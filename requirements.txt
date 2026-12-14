@@ -2,3 +2,4 @@ streamlit>=1.40,<2
 psycopg2-binary
 sqlalchemy
 openpyxl
+Pillow
