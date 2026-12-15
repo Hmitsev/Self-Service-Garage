@@ -362,55 +362,70 @@ def notify(recipient_role, title, message, user_id=None, target_page=None, reser
 # The browser component follows the Academy.Manager Web Push opt-in pattern.
 # It registers the service worker from the Streamlit static directory.
 PUSH_COMPONENT = st.components.v2.component(
-    'garage_push_opt_in_v1',
-    html="""<div class="garage-push">
-      <button type="button" id="enable">🔔 Активирай PUSH известия</button>
-      <span id="status" aria-live="polite"></span>
-    </div>""",
-    css=""".garage-push{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 0;color:white}
-    .garage-push button{background:#9b1717;color:white;border:1px solid #ff7777;border-radius:10px;padding:10px 14px;cursor:pointer;font-weight:700}
-    .garage-push button:disabled{opacity:.7;cursor:default}
-    #status{font-size:.82rem;color:#fff}""",
+    'garage_push_opt_in_v2',
+    html="""<div id="push-overlay" hidden><div class="push-dialog">
+      <div class="push-icon">🔔</div><h3>Известия от Self-Service Garage</h3>
+      <p>Разрешете известията, за да получавате нови резервации, оферти, потвърждения и съобщения, дори когато приложението е затворено.</p>
+      <button type="button" id="push-allow">🔔 Разреши известията</button>
+      <button type="button" id="push-later">По-късно</button>
+      <div id="push-status" aria-live="polite"></div>
+    </div></div><div id="push-error" aria-live="polite"></div>""",
+    css="""#push-overlay{position:fixed;inset:0;z-index:999999;background:rgba(0,0,0,.8);display:flex;align-items:center;justify-content:center;padding:14px}
+    #push-overlay[hidden]{display:none!important}.push-dialog{width:min(420px,94vw);background:linear-gradient(145deg,#140606,#2d0c0c);border:1px solid #e05b5b;border-radius:20px;padding:24px;text-align:center;box-shadow:0 20px 60px #0009;color:white}
+    .push-dialog h3{color:white;font-size:1.25rem}.push-dialog p{color:#f1dede;line-height:1.5}.push-icon{font-size:44px}
+    .push-dialog button{width:100%;padding:12px;border-radius:11px;margin-top:10px;cursor:pointer;border:1px solid #f77;color:white;background:#9b1717;font-weight:800}
+    #push-later{background:transparent;border-color:#b99;color:#ddd}#push-status,#push-error{font-size:.85rem;margin-top:9px;color:#fff}
+    #push-error:empty{display:none}""",
     js="""export default function(component){
       const {parentElement,data,setStateValue,setTriggerValue}=component;
-      const button=parentElement.querySelector('#enable');
-      const status=parentElement.querySelector('#status');
-      const keyBytes=(s)=>{const v=(s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/');return Uint8Array.from(atob(v),c=>c.charCodeAt(0));};
+      const overlay=parentElement.querySelector('#push-overlay'),allow=parentElement.querySelector('#push-allow');
+      const later=parentElement.querySelector('#push-later'),status=parentElement.querySelector('#push-status');
+      const errorBox=parentElement.querySelector('#push-error');
+      const keyBytes=(s)=>Uint8Array.from(atob((s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
       const publish=(sub)=>{setStateValue('subscription',JSON.stringify(sub.toJSON()));setStateValue('userAgent',navigator.userAgent);setTriggerValue('saveRequest',Date.now());};
-      async function subscribe(){
+      const timeout=(promise,ms)=>Promise.race([promise,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Service Worker не се активира навреме.')),ms))]);
+      async function activeRegistration(){
         const reg=await navigator.serviceWorker.register('/app/static/service-worker.js',{scope:'/app/static/',updateViaCache:'none'});
+        if(reg.active && reg.active.state==='activated')return reg;
+        const worker=reg.installing||reg.waiting||reg.active;
+        if(!worker)throw new Error('Не е намерен Service Worker. Проверете static/service-worker.js.');
+        await timeout(new Promise((resolve,reject)=>{
+          if(worker.state==='activated'){resolve();return;}
+          const changed=()=>{if(worker.state==='activated'){worker.removeEventListener('statechange',changed);resolve();}
+            else if(worker.state==='redundant'){worker.removeEventListener('statechange',changed);reject(new Error('Service Worker е невалиден.'));}};
+          worker.addEventListener('statechange',changed);
+        }),15000);
+        return reg;
+      }
+      async function subscribe(){
+        const reg=await activeRegistration();
         let sub=await reg.pushManager.getSubscription();
-        if(sub && sub.options && sub.options.applicationServerKey){
-          const current=Array.from(new Uint8Array(sub.options.applicationServerKey));
-          const expected=Array.from(keyBytes(data.publicKey));
-          if(current.length!==expected.length || current.some((x,i)=>x!==expected[i])){await sub.unsubscribe();sub=null;}
+        if(sub&&sub.options&&sub.options.applicationServerKey){
+          const a=Array.from(new Uint8Array(sub.options.applicationServerKey)),b=Array.from(keyBytes(data.publicKey));
+          if(a.length!==b.length||a.some((v,i)=>v!==b[i])){await sub.unsubscribe();sub=null;}
         }
         if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(data.publicKey)});
-        publish(sub);return sub;
+        publish(sub);
       }
       async function boot(){
-        if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)){
-          status.textContent='Този браузър не поддържа Web Push.';button.disabled=true;return;
-        }
+        if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window))return;
         if(Notification.permission==='granted'){
-          try{await subscribe();status.textContent='✅ PUSH е активиран на това устройство.';button.textContent='🔔 Обнови абонамента';}catch(e){status.textContent='Натисни бутона за повторен опит.';}
-        }else if(Notification.permission==='denied'){
-          status.textContent='Известията са блокирани от настройките на браузъра.';button.disabled=true;
-        }
+          try{await subscribe();}catch(e){errorBox.textContent='⚠️ PUSH: '+(e.message||String(e));}
+        }else if(Notification.permission==='default'&&!sessionStorage.getItem('garage_push_later_v2'))overlay.hidden=false;
       }
-      button.addEventListener('click',async()=>{
-        button.disabled=true;status.textContent='Активиране...';
+      allow.addEventListener('click',async()=>{
+        allow.disabled=true;later.disabled=true;status.textContent='Активиране на известията...';
         try{
           const permission=await Notification.requestPermission();
-          if(permission!=='granted')throw new Error('Не е дадено разрешение за известия.');
-          await subscribe();status.textContent='✅ PUSH е активиран на това устройство.';button.textContent='🔔 Обнови абонамента';
-        }catch(e){status.textContent='⚠️ '+(e.message||String(e));}
-        finally{button.disabled=false;}
+          if(permission!=='granted')throw new Error('Известията не са разрешени от браузъра.');
+          await subscribe();status.textContent='✅ Известията са активирани.';
+          setTimeout(()=>{overlay.hidden=true;},900);
+        }catch(e){status.textContent='⚠️ '+(e.message||String(e));allow.disabled=false;later.disabled=false;}
       });
-      boot().catch(()=>{status.textContent='Неуспешна проверка на PUSH.';});
+      later.addEventListener('click',()=>{sessionStorage.setItem('garage_push_later_v2','1');overlay.hidden=true;});
+      boot().catch(()=>{});
     }"""
 )
-
 
 def render_push_opt_in(role,user_id=None):
     if not push_ready():
