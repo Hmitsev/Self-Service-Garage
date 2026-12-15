@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / 'static'  # Streamlit serves project-root/static at /app/static/
 STATIC.mkdir(parents=True, exist_ok=True)
 
-candidates = ['Designer (лого).jpg','Designer (27).jpg', 'Designer (25).png', 'Designer (26).png']
+candidates = ['Designer (лого).jpg', 'Designer (27).jpg', 'Designer (25).png', 'Designer (26).png']
 source = next((ROOT / n for n in candidates if (ROOT / n).is_file()), None)
 if source is None:
     raise SystemExit('PWA: missing image. Upload Designer (27).jpg to the repository root.')
@@ -77,16 +77,16 @@ BANNER = r'''<!-- garage-install-banner-v1 -->
   var deferred=null;
   var dismissed=false;
   function standalone(){return window.matchMedia('(display-mode: standalone)').matches||window.navigator.standalone===true;}
-  function update(){bar.style.display=(!standalone()&&!dismissed)?'flex':'none';}
+  function update(){bar.style.display=(!standalone()&&!dismissed)?'flex':'none';install.textContent=deferred?'📥 Инсталирай':'📲 Как да инсталирам';}
   function message(text){help.textContent=text;help.style.display='block';}
-  window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();deferred=e;update();});
+  window.addEventListener('beforeinstallprompt',function(e){e.preventDefault();deferred=e;installReady=true;update();});
   window.addEventListener('appinstalled',function(){deferred=null;dismissed=true;update();});
   window.addEventListener('pageshow',update);
   window.matchMedia('(display-mode: standalone)').addEventListener?.('change',update);
   later.addEventListener('click',function(){dismissed=true;update();});
   install.addEventListener('click',async function(){
     if(deferred){
-      var promptEvent=deferred;deferred=null;
+      var promptEvent=deferred;deferred=null;update();
       try{await promptEvent.prompt();var choice=await promptEvent.userChoice;
         if(choice&&choice.outcome==='accepted'){message('Инсталацията е заявена. Отворете приложението от новата икона.');}
         else{message('Можете да инсталирате приложението и по-късно.');}
