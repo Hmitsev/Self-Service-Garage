@@ -232,6 +232,13 @@ def init_db():
             }
             for key, value in defaults.items():
                 cur.execute("INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING", (key, value))
+            cur.execute("INSERT INTO settings(key,value) VALUES('standard_hour_fee','15.00') ON CONFLICT(key) DO NOTHING")
+            cur.execute("INSERT INTO settings(key,value) VALUES('discount_percent','20') ON CONFLICT(key) DO NOTHING")
+            cur.execute("INSERT INTO settings(key,value) VALUES('garage_price_migration','1') ON CONFLICT(key) DO NOTHING RETURNING key")
+            if cur.fetchone():
+                cur.execute("UPDATE settings SET value='12.00' WHERE key='reservation_fee' AND value='20.00'")
+            cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS admin_created BOOLEAN NOT NULL DEFAULT FALSE")
+
 
 def setting(key, fallback=""):
     row = fetchone("SELECT value FROM settings WHERE key=%s", (key,))
@@ -681,7 +688,7 @@ def create_login_session(role, user_id=None):
 def restore_login_session():
     token = st.session_state.get("login_token") or st.query_params.get("session")
     if not token: return False
-    row = fetchone("SELECT * FROM login_sessions WHERE token_hash=%s AND last_seen >= NOW()-INTERVAL '7 days'", (session_hash(token),))
+    row = fetchone("SELECT * FROM login_sessions WHERE token_hash=%s AND last_seen >= NOW()-INTERVAL '30 days'", (session_hash(token),))
     if not row:
         st.query_params.pop("session",None); return False
     execute("UPDATE login_sessions SET last_seen=NOW() WHERE id=%s",(row["id"],))
@@ -1157,7 +1164,7 @@ def history(user_id):
             elif r.get("parts_status")=="Без избрани части":
                 st.info("Не са избрани части. Дължи се само таксата за заявения час.")
             if r.get("payment_status")=="paid":
-                st.success(f"✅ Платено в тестов режим: {float(r.get('final_amount') or 0):.2f} €")
+                st.success('🎁 Free резервация' if r.get('payment_method')=='free' else (f"✅ Платено по банка: {float(r.get('final_amount') or 0):.2f} €" if r.get('payment_method')=='bank' else f"✅ Платено в тестов режим: {float(r.get('final_amount') or 0):.2f} €"))
             else:
                 can_pay = (not r["wants_parts"]) or r.get("parts_status") in ["Изборът е потвърден","Без избрани части"]
                 if can_pay:
@@ -1313,9 +1320,9 @@ def client_panel():
         ("💬 Чат с Admin", "Чат с администрацията"),
     ]
     # Two rows of three buttons remain usable on a phone.
-    for start in range(0,len(nav_items),3):
-        nav_columns=st.columns(3)
-        for column,(label,page_name) in zip(nav_columns,nav_items[start:start+3]):
+    for start in range(0,len(nav_items),2):
+        nav_columns=st.columns(2)
+        for column,(label,page_name) in zip(nav_columns,nav_items[start:start+2]):
             with column:
                 if st.button(
                     label,
@@ -1366,9 +1373,63 @@ def client_panel():
         st.write(f"**Телефон:** {user['phone']}")
         st.write(f"**Имейл:** {user['email'] or '—'}")
 
+def admin_create_reservation():
+    st.markdown('### 📌 Административна резервация')
+    enabled=st.checkbox('Резервирай час от администрацията',key='admin_book_enabled')
+    if not enabled:return
+    people=fetchall('SELECT id,first_name,last_name,phone FROM users ORDER BY first_name,last_name')
+    if not people:
+        st.warning('Първо трябва да има регистриран клиент, към когото да се свърже резервацията.')
+        return
+    labels={f"{r['first_name']} {r['last_name']} · {r['phone']} · #{r['id']}":r['id'] for r in people}
+    client_label=st.selectbox('Клиент',list(labels),key='admin_book_user')
+    day=st.date_input('Дата на резервацията',min_value=date.today(),key='admin_book_date')
+    slots=day_slots(day)
+    if not slots:st.warning('Няма налични часове за избраната дата.');return
+    step=max(30,int(setting('slot_minutes','60')))
+    free=[i for i,x in enumerate(slots) if not x['is_busy']]
+    if not free:st.warning('Всички часове са заети.');return
+    start_idx=st.selectbox('Начален час',free,format_func=lambda i:slots[i]['time'],key='admin_book_start')
+    ends=[]
+    for i in range(start_idx,len(slots)):
+        if slots[i]['is_busy']:break
+        ends.append(i)
+    end_idx=st.selectbox('Последен часови блок',ends,format_func=lambda i:slots[i]['time'],key='admin_book_end')
+    count=end_idx-start_idx+1
+    start_time=datetime.strptime(slots[start_idx]['time'],'%H:%M').time()
+    end_time=(datetime.combine(day,datetime.strptime(slots[end_idx]['time'],'%H:%M').time())+timedelta(minutes=step)).time()
+    total=round(count*reservation_fee(),2)
+    st.info(f'{day:%d.%m.%Y} · {start_time:%H:%M}–{end_time:%H:%M} · {count} × {reservation_fee():.2f} € = {total:.2f} €')
+    c1,c2=st.columns(2)
+    free_clicked=c1.button('✅ Потвърди Free',key='admin_book_free',use_container_width=True)
+    bank_clicked=c2.button('🏦 Резервация по банка',key='admin_book_bank',use_container_width=True)
+    if not (free_clicked or bank_clicked):return
+    # Atomic overlap guard, serialized by a transaction-scoped advisory lock for this date.
+    with db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(%s)',(int(day.strftime('%Y%m%d')),))
+            cur.execute("""SELECT id FROM reservations WHERE reservation_date=%s
+                AND status NOT IN ('Отказана','Анулирана') AND start_time<%s AND end_time>%s LIMIT 1""",
+                (day,end_time,start_time))
+            if cur.fetchone():
+                st.error('Междувременно този час е зает. Изберете друг период.');return
+            cur.execute("""INSERT INTO reservations(user_id,reservation_date,start_time,end_time,status,
+                wants_parts,final_amount,payment_status,payment_method,paid_at,test_payment,
+                payment_due_type,admin_created,admin_note)
+                VALUES(%s,%s,%s,%s,'Потвърдена',FALSE,%s,'paid',%s,NOW(),FALSE,'reservation',TRUE,%s)
+                RETURNING id""",(labels[client_label],day,start_time,end_time,
+                  total if bank_clicked else 0,'bank' if bank_clicked else 'free',
+                  'Административна резервация: платена по банка.' if bank_clicked else 'Административна безплатна резервация.'))
+            rid=cur.fetchone()['id']
+    notify('client','Нова потвърдена резервация',f'Резервация #{rid} за {day:%d.%m.%Y}, {start_time:%H:%M}–{end_time:%H:%M}.',
+           user_id=labels[client_label],target_page='Моите резервации',reservation_id=rid)
+    st.session_state.admin_flash=f"Резервация #{rid} е записана: {'по банка' if bank_clicked else 'Free'}."
+    st.rerun()
+
 def admin_reservations():
     expire_stale_parts_requests()
     admin_calendar()
+    admin_create_reservation()
     st.subheader("Мониторинг на резервациите")
     statuses=["Очаква потвърждение","Потвърдена","Отказана","Завършена"]
     selected=st.multiselect("Покажи",statuses[:2],default=statuses[:2])
@@ -1495,6 +1556,9 @@ def admin_finance():
     paid=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE payment_status='paid'")["total"] or 0)
     due=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE final_amount IS NOT NULL AND payment_status<>'paid' AND status NOT IN ('Отказана','Анулирана')")["total"] or 0)
     spent=float(fetchone("SELECT COALESCE(SUM(amount),0) total FROM expenses")["total"] or 0)
+    bank=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE payment_status='paid' AND payment_method='bank'")['total'] or 0)
+    free_count=int(fetchone("SELECT COUNT(*) c FROM reservations WHERE payment_method='free' AND admin_created=TRUE")['c'])
+    st.caption(f'🏦 Платено по банка: {bank:.2f} €  |  🎁 Free резервации: {free_count}')
     c1,c2,c3,c4=st.columns(4); c1.metric("Постъпления",f"{paid:.2f} €"); c2.metric("Очаквани",f"{due:.2f} €"); c3.metric("Разходи",f"{spent:.2f} €"); c4.metric("Нетно",f"{paid-spent:.2f} €")
     with st.form("garage_expense",clear_on_submit=True):
         d=st.date_input("Дата",date.today()); cat=st.selectbox("Категория",["Инструменти","Консумативи","Ток","Вода","Други"])
@@ -1502,12 +1566,12 @@ def admin_finance():
     if save:
         if amount<=0: st.error("Сумата трябва да бъде по-голяма от 0.")
         else: execute("INSERT INTO expenses(expense_date,category,amount,description) VALUES(%s,%s,%s,%s)",(d,cat,amount,desc.strip() or None)); st.rerun()
-    incomes=fetchall("""SELECT r.id,r.paid_at,r.final_amount,r.payment_due_type,r.test_payment,u.first_name,u.last_name,r.reservation_date
+    incomes=fetchall("""SELECT r.id,r.paid_at,r.final_amount,r.payment_due_type,r.payment_method,r.test_payment,u.first_name,u.last_name,r.reservation_date
                         FROM reservations r JOIN users u ON u.id=r.user_id WHERE r.payment_status='paid' ORDER BY r.paid_at DESC""")
     expenses=fetchall("SELECT id,expense_date,category,amount,description,created_at FROM expenses ORDER BY expense_date DESC,id DESC")
     movements=[]
     for x in incomes:
-        movements.append({"Дата":x.get("paid_at") or x.get("reservation_date"),"Тип":"Приход","Източник":f"Резервация #{x['id']} · {x['first_name']} {x['last_name']}","Основание":"Части + такса за час" if x.get("payment_due_type")=="parts_and_reservation" else ("Части" if x.get("payment_due_type")=="parts" else "Такса за час"),"Приход EUR":float(x.get("final_amount") or 0),"Разход EUR":0.0,"Тестово":"Да" if x.get("test_payment") else "Не"})
+        movements.append({"Дата":x.get("paid_at") or x.get("reservation_date"),"Тип":"Free" if x.get("payment_method")=="free" else "Приход по банка" if x.get("payment_method")=="bank" else "Приход","Източник":f"Резервация #{x['id']} · {x['first_name']} {x['last_name']}","Основание":"Части + такса за час" if x.get("payment_due_type")=="parts_and_reservation" else ("Части" if x.get("payment_due_type")=="parts" else "Такса за час"),"Приход EUR":float(x.get("final_amount") or 0),"Разход EUR":0.0,"Тестово":"Да" if x.get("test_payment") else "Не"})
     for x in expenses:
         movements.append({"Дата":x.get("created_at") or x.get("expense_date"),"Тип":"Разход","Източник":x.get("category"),"Основание":x.get("description") or "Без описание","Приход EUR":0.0,"Разход EUR":float(x.get("amount") or 0),"Тестово":"Не"})
     movements.sort(key=lambda x:str(x["Дата"]),reverse=True)
@@ -1538,7 +1602,7 @@ def admin_panel():
         )
         unread=fetchone("SELECT COUNT(*) c FROM garage_chat_messages WHERE sender_role='client' AND NOT is_read")['c']
         if unread:st.warning(f'💬 {unread} непрочетени съобщения')
-        st.caption("🔒 Стабилна сесия: входът се пази до 7 дни")
+        st.caption("🔒 Стабилна сесия: входът се пази до 30 дни при използване")
         if st.button("Изход"):
             logout()
 
@@ -1729,7 +1793,16 @@ def admin_panel():
             opening = st.text_input("Отваряне", value=setting("open_hour"))
             closing = st.text_input("Затваряне", value=setting("close_hour"))
             duration = st.number_input("Слот (минути)", 30, 240, int(setting("slot_minutes")), 30)
-            fee = st.number_input("Такса за резервация (€)", 0.0, 1000.0, reservation_fee(), 0.01)
+            st.markdown('#### 💶 Управление на цена за час')
+            standard=st.number_input('Стандартна цена за час (€)',min_value=0.0,max_value=1000.0,
+                value=float(setting('standard_hour_fee','15.00')),step=0.50)
+            discount=st.number_input('Отстъпка (%)',min_value=0.0,max_value=100.0,
+                value=float(setting('discount_percent','20')),step=1.0)
+            calculated=round(standard*(1-discount/100),2)
+            st.caption(f'Цена след отстъпка: {calculated:.2f} €/час')
+            use_discount=st.checkbox('Прилагай изчислената цена след отстъпката при запис',value=True)
+            fee = st.number_input('Активна цена за час (€)',min_value=0.0,max_value=1000.0,
+                value=reservation_fee(),step=0.01,help='Тази цена се начислява на всички нови резервации.')
             new_pin = st.text_input("Нов администраторски PIN", type="password")
             if st.form_submit_button("Запази настройки"):
                 datetime.strptime(opening,"%H:%M")
@@ -1737,7 +1810,9 @@ def admin_panel():
                 set_setting("open_hour",opening)
                 set_setting("close_hour",closing)
                 set_setting("slot_minutes",duration)
-                set_setting("reservation_fee",fee)
+                set_setting("standard_hour_fee",standard)
+                set_setting("discount_percent",discount)
+                set_setting("reservation_fee",calculated if use_discount else fee)
                 if new_pin:
                     set_setting("admin_pin_hash",hash_value(new_pin))
                 st.success("Потвърдено: настройките са запазени.")
