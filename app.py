@@ -209,6 +209,10 @@ def init_db():
           message TEXT NOT NULL,is_read BOOLEAN NOT NULL DEFAULT FALSE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
         "CREATE INDEX IF NOT EXISTS idx_garage_chat ON garage_chat_messages(user_id,id DESC)",
+        "ALTER TABLE garage_chat_messages ADD COLUMN IF NOT EXISTS file_name TEXT",
+        "ALTER TABLE garage_chat_messages ADD COLUMN IF NOT EXISTS file_mime TEXT",
+        "ALTER TABLE garage_chat_messages ADD COLUMN IF NOT EXISTS file_data BYTEA",
+
 
         """CREATE TABLE IF NOT EXISTS garage_push_settings(
             key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
@@ -276,6 +280,14 @@ def apply_style():
     .slot-busy {{padding:11px;text-align:center;border-radius:10px;background:#7f1d1d;border:1px solid #ef4444;color:white;font-weight:700;margin-bottom:6px;}}
     .stButton>button {{border-radius:10px;font-weight:700;}}
 
+      @media(max-width:700px) {{
+        .block-container {{padding-left:12px!important;padding-right:12px!important;max-width:100%!important;}}
+        div[data-testid="stForm"] div[data-testid="stHorizontalBlock"] {{flex-direction:column!important;gap:0!important;}}
+        div[data-testid="stForm"] div[data-testid="column"] {{width:100%!important;min-width:0!important;flex:1 1 100%!important;}}
+        div[data-testid="stForm"] input {{min-width:0!important;max-width:100%!important;}}
+        div[data-testid="stForm"] button {{width:100%!important;min-height:48px!important;}}
+        div[data-testid="stTabs"] button {{min-width:0!important;white-space:normal!important;}}
+      }}
     /* Client navigation buttons */
     div[data-testid="stHorizontalBlock"] .stButton > button {{
         width:100%; min-height:54px; border-radius:14px;
@@ -494,26 +506,46 @@ def notification_center(role,user_id=None):
 
 @st.fragment(run_every='8s')
 def chat_thread(uid,role):
+    if role == 'client' and (st.session_state.get('role')!='client' or st.session_state.get('user_id')!=uid):
+        st.error('Нямате достъп до този разговор.');return
+    if role == 'admin' and st.session_state.get('role')!='admin':
+        st.error('Нямате достъп до този разговор.');return
     rows=fetchall('SELECT * FROM garage_chat_messages WHERE user_id=%s ORDER BY id DESC LIMIT 100',(uid,))
     contact=fetchone('SELECT first_name,last_name FROM users WHERE id=%s',(uid,)) if role=='admin' else None
     contact_name=f"{contact['first_name']} {contact['last_name']}" if contact else 'Клиент'
     for r in reversed(rows):
         with st.chat_message('assistant' if r['sender_role']=='admin' else 'user'):
-            st.caption(('Admin' if r['sender_role']=='admin' else ('Вие' if role=='client' else contact_name))+f" · {r['created_at']:%d.%m.%Y %H:%M}")
-            st.write(r['message'])
+            sender='Admin' if r['sender_role']=='admin' else ('Вие' if role=='client' else contact_name)
+            st.caption(f"{sender} · {r['created_at']:%d.%m.%Y %H:%M}")
+            if r.get('message'):st.write(r['message'])
+            if r.get('file_data'):
+                content=bytes(r['file_data'])
+                name=r.get('file_name') or 'attachment'
+                mime=r.get('file_mime') or 'application/octet-stream'
+                if mime.startswith('image/'):
+                    st.image(content,caption=name,use_container_width=True)
+                st.download_button('📎 Изтегли '+name,content,file_name=name,mime=mime,key=f"chat_download_{role}_{r['id']}")
     execute('UPDATE garage_chat_messages SET is_read=TRUE WHERE user_id=%s AND sender_role<>%s AND NOT is_read',(uid,role))
     with st.form(f'chat_{role}_{uid}',clear_on_submit=True):
         text=st.text_area('Ново съобщение',max_chars=2000)
+        attachment=st.file_uploader('📎 Снимка или файл (до 8 MB)',type=['png','jpg','jpeg','webp','gif','pdf','txt','docx','xlsx'],key=f'chat_attach_{role}_{uid}')
         send=st.form_submit_button('📨 Изпрати',use_container_width=True)
     if send:
-        if not text.strip():st.warning('Напишете съобщение.');return
-        execute('INSERT INTO garage_chat_messages(user_id,sender_role,message) VALUES(%s,%s,%s)',(uid,role,text.strip()))
+        if not text.strip() and not attachment:st.warning('Напишете съобщение или прикачете файл.');return
+        content=attachment.getvalue() if attachment else None
+        if content and len(content)>8*1024*1024:st.error('Файлът е по-голям от 8 MB.');return
+        allowed={'image/png','image/jpeg','image/webp','image/gif','application/pdf','text/plain',
+                 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}
+        mime=attachment.type if attachment else None
+        if attachment and mime not in allowed:st.error('Неподдържан формат на файла.');return
+        name=Path(attachment.name).name[:180] if attachment else None
+        execute("INSERT INTO garage_chat_messages(user_id,sender_role,message,file_name,file_mime,file_data) VALUES(%s,%s,%s,%s,%s,%s)",(uid,role,text.strip(),name,mime,psycopg2.Binary(content) if content else None))
         if role=='client':
-            notify('admin','Ново съобщение в чата','Клиент изпрати съобщение.',target_page='Чат')
+            notify('admin','Ново съобщение в чата','Клиент изпрати съобщение или файл.',target_page='Чат')
         else:
-            notify('client','Ново съобщение от Admin','Имате нов отговор в чата.',user_id=uid,target_page='Чат с администрацията')
+            notify('client','Ново съобщение от Admin','Имате нов отговор или файл в чата.',user_id=uid,target_page='Чат с администрацията')
         st.rerun()
-
 
 def admin_chat():
     st.subheader('💬 Чат с клиенти')
@@ -530,6 +562,19 @@ def admin_chat():
 @st.fragment(run_every='30s')
 def admin_calendar():
     st.markdown('### 📅 Календар на заетостта')
+    st.markdown("""<style>
+    div[class*="st-key-cal_"] button {
+      background:rgba(35,28,31,.38)!important;
+      border:1px solid rgba(255,255,255,.24)!important;
+      backdrop-filter:blur(12px) saturate(125%);
+      -webkit-backdrop-filter:blur(12px) saturate(125%);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 4px 12px rgba(0,0,0,.16)!important;
+      color:#fff!important;border-radius:13px!important;min-height:48px!important;
+    }
+    div[class*="st-key-cal_"] button:hover {background:rgba(90,55,55,.53)!important;border-color:rgba(255,255,255,.48)!important;}
+    @media(max-width:640px){div[class*="st-key-cal_"] button{padding:5px 2px!important;min-height:39px!important;font-size:.75rem!important;}}
+    </style>""",unsafe_allow_html=True)
+
     today=date.today();a,b=st.columns(2)
     month=a.selectbox('Месец',range(1,13),index=today.month-1,key='cal_month')
     year=int(b.number_input('Година',2020,2100,today.year,key='cal_year'))
@@ -1489,7 +1534,7 @@ def admin_panel():
     with st.sidebar:
         page = st.radio(
             "Админ меню",
-            ["Табло", "Резервации", "Архив", "Статистика", "Чат", "Технически сигнали", "Видео съдържание", "Помощ AUTODOC", "Финанси", "Настройки"],
+            ["Табло", "Резервации", "Архив", "Статистика", "Технически сигнали", "Видео съдържание", "Помощ AUTODOC", "Финанси", "Настройки", "Чат"],
         )
         unread=fetchone("SELECT COUNT(*) c FROM garage_chat_messages WHERE sender_role='client' AND NOT is_read")['c']
         if unread:st.warning(f'💬 {unread} непрочетени съобщения')
