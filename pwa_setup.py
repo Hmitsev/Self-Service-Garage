@@ -19,7 +19,7 @@ for size in (192, 512):
         image.save(STATIC / f'garage-{size}.png', 'PNG')
 
 manifest = {
-    'id': '/', 'name': 'Self-Service Garage', 'short_name': 'Self-Service Garage',
+    'id': '/', 'name': 'Self-Service Garage', 'short_name': 'SS Garage',
     'description': 'Сервиз за самообслужване', 'lang': 'bg',
     'start_url': '/', 'scope': '/', 'display': 'standalone',
     'background_color': '#170707', 'theme_color': '#170707',
