@@ -1107,8 +1107,9 @@ def history(user_id, parts_only=False):
     if not rows: st.info("Няма заявки за части." if parts_only else "Все още няма резервации."); return
     for r in rows:
         day=r["reservation_date"].isoformat(); start_hour=r["start_time"].strftime("%H:%M"); end_hour=r["end_time"].strftime("%H:%M")
-        status_icon = "🟠" if r["status"]=="Очаква потвърждение" else ("🟢" if r["status"]=="Потвърдена" else "⚪")
-        with st.expander(f"{status_icon} {day} • {start_hour}–{end_hour} • {r['status']}"):
+        display_status = (r.get("parts_status") or "Очаква потвърждение") if parts_only else r["status"]
+        status_icon = ("🟠" if display_status=="Очаква потвърждение" else "🔵" if display_status=="Оферта изпратена" else "🟡" if display_status=="Очаква плащане" else "🟢" if display_status in ("Потвърдена", "Закупени") else "⚪")
+        with st.expander(f"{status_icon} {day} • {start_hour}–{end_hour} • {display_status}"):
             if not parts_only:
                 st.write(f"**Статус резервация:** {r['status']}")
                 st.write(f"**Плащане за часа:** {'Free' if r.get('payment_method')=='free' else 'По банка' if r.get('payment_method')=='bank' else 'Тестово платено' if r.get('payment_status')=='paid' else 'Очаква плащане'}")
@@ -1117,6 +1118,14 @@ def history(user_id, parts_only=False):
                 if r.get("parts_status")=="Изтекла заявка":
                     st.warning("Заявката за части е изтекла. Резервацията на сервизния пост остава активна.")
                 st.write("**Заявка за части:**","Да" if r["wants_parts"] else "Не")
+                if display_status=="Очаква потвърждение":
+                    st.warning("🟠 Заявката е изпратена до администрацията. Очаквайте преглед и оферта за частите. Ще получите известие, когато офертата е готова.")
+                elif display_status=="Оферта изпратена":
+                    st.info("🔵 Получена е оферта. Прегледайте артикулите по-долу, изберете желаните части и потвърдете, за да преминете към плащане.")
+                elif display_status=="Очаква плащане":
+                    st.warning("🟡 Изборът е потвърден. Следва тестово плащане по-долу.")
+                elif display_status=="Закупени":
+                    st.success("🟢 Плащането е отчетено. Администрацията може да поръча избраните части.")
                 if r.get("parts_status"): st.write("**Статус части:**",r["parts_status"])
                 if r.get("expires_at") and r.get("payment_status") != "paid" and r.get("parts_status") in ["Очаква потвърждение","Оферта изпратена","Избор от клиента","Очаква плащане"]:
                     st.warning(f"Срок за действие: {r['expires_at']:%d.%m.%Y %H:%M}. След този час резервацията се освобождава автоматично.")
@@ -1170,9 +1179,7 @@ def history(user_id, parts_only=False):
                 
                 elif r.get("parts_status")=="Без избрани части":
                     st.info("Не са избрани части. Резервацията остава непроменена.")
-                if r.get('parts_status')!='Очаква плащане':
-                    st.success('🎁 Free резервация' if r.get('payment_method')=='free' else (f"✅ Платено по банка: {float(r.get('final_amount') or 0):.2f} €" if r.get('payment_method')=='bank' else f"✅ Платено в тестов режим: {float(r.get('final_amount') or 0):.2f} €"))
-                else:
+                if r.get('parts_status')=='Очаква плащане':
                     can_pay = r.get("parts_status")=="Очаква плащане"
                     if can_pay:
                         amount=float(r.get("selected_items_total") or 0)
