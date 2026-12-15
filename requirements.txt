@@ -3,3 +3,5 @@ psycopg2-binary
 sqlalchemy
 openpyxl
 Pillow
+# Add this dependency to your EXISTING requirements.txt; do not replace the file.
+pywebpush>=2.0,<3
