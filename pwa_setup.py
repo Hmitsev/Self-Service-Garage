@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / 'static'  # Streamlit serves project-root/static at /app/static/
 STATIC.mkdir(parents=True, exist_ok=True)
 
-candidates = ['Designer (27).jpg', 'Designer (25).png', 'Designer (26).png']
+candidates = ['Designer (лого).jpg','Designer (27).jpg', 'Designer (25).png', 'Designer (26).png']
 source = next((ROOT / n for n in candidates if (ROOT / n).is_file()), None)
 if source is None:
     raise SystemExit('PWA: missing image. Upload Designer (27).jpg to the repository root.')
