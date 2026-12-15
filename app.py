@@ -3,6 +3,7 @@ import uuid
 import hashlib
 import base64
 import json
+import calendar
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -202,6 +203,13 @@ def init_db():
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
         "CREATE INDEX IF NOT EXISTS idx_garage_push_target ON garage_push_subscriptions(recipient_role,user_id,active)",
+        """CREATE TABLE IF NOT EXISTS garage_chat_messages(
+          id BIGSERIAL PRIMARY KEY,user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          sender_role TEXT NOT NULL CHECK(sender_role IN ('admin','client')),
+          message TEXT NOT NULL,is_read BOOLEAN NOT NULL DEFAULT FALSE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+        "CREATE INDEX IF NOT EXISTS idx_garage_chat ON garage_chat_messages(user_id,id DESC)",
+
         """CREATE TABLE IF NOT EXISTS garage_push_settings(
             key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
 
@@ -455,31 +463,104 @@ def render_push_opt_in(role,user_id=None):
         except Exception:
             st.caption('Абонаментът не можа да се запази. Опитай отново.')
 
-def notification_center(role, user_id=None):
-    if role == "client":
-        rows=fetchall("""SELECT * FROM notifications WHERE recipient_role='client' AND user_id=%s
-                          ORDER BY is_read ASC,created_at DESC LIMIT 30""",(user_id,))
+def notification_center(role,user_id=None):
+    # Remove historical read entries without touching pending notifications.
+    if role=='client':
+        execute("DELETE FROM notifications WHERE recipient_role='client' AND user_id=%s AND is_read",(user_id,))
     else:
-        rows=fetchall("""SELECT * FROM notifications WHERE recipient_role='admin'
-                          ORDER BY is_read ASC,created_at DESC LIMIT 30""")
-    unread=[r for r in rows if not r["is_read"]]
-    label=f"🔔 {len(unread)}" if unread else "🔔"
-    with st.popover(label, use_container_width=True):
-        st.markdown("### Известия")
-        if not rows:
-            st.caption("Няма известия.")
+        execute("DELETE FROM notifications WHERE recipient_role='admin' AND is_read")
+    if role=='client':
+        rows=fetchall("SELECT * FROM notifications WHERE recipient_role='client' AND user_id=%s AND NOT is_read ORDER BY id DESC LIMIT 50",(user_id,))
+    else:
+        rows=fetchall("SELECT * FROM notifications WHERE recipient_role='admin' AND NOT is_read ORDER BY id DESC LIMIT 50")
+    if not rows:return
+    with st.popover(f"🔔 {len(rows)}"):
+        st.markdown('### Нови известия')
+        if st.button('✅ Прочети всички',key=f'clear_{role}_{user_id}'):
+            if role=='client':execute("DELETE FROM notifications WHERE recipient_role='client' AND user_id=%s",(user_id,))
+            else:execute("DELETE FROM notifications WHERE recipient_role='admin'")
+            st.rerun()
         for n in rows:
-            icon="🔔" if not n["is_read"] else "✓"
-            st.markdown(f"**{icon} {n['title']}**")
-            st.write(n["message"])
-            st.caption(n["created_at"].strftime("%d.%m.%Y %H:%M"))
-            if not n["is_read"]:
-                if st.button("Прочетено",key=f"read_notification_{role}_{n['id']}",use_container_width=True):
-                    execute("UPDATE notifications SET is_read=TRUE,read_at=NOW() WHERE id=%s",(n["id"],))
-                    if role=="client" and n.get("target_page"):
-                        st.session_state.client_page=n["target_page"]
-                    st.rerun()
-            st.markdown("---")
+            st.write(f"🔔 **{n['title']}**")
+            st.write(n['message'])
+            if st.button('Прочетено',key=f"n_{role}_{n['id']}"):
+                if role=='client':
+                    execute('DELETE FROM notifications WHERE id=%s AND recipient_role=%s AND user_id=%s',(n['id'],role,user_id))
+                    if n.get('target_page'):st.session_state.client_page=n['target_page']
+                else:execute('DELETE FROM notifications WHERE id=%s AND recipient_role=%s',(n['id'],role))
+                st.rerun()
+            st.divider()
+
+
+@st.fragment(run_every='8s')
+def chat_thread(uid,role):
+    rows=fetchall('SELECT * FROM garage_chat_messages WHERE user_id=%s ORDER BY id DESC LIMIT 100',(uid,))
+    contact=fetchone('SELECT first_name,last_name FROM users WHERE id=%s',(uid,)) if role=='admin' else None
+    contact_name=f"{contact['first_name']} {contact['last_name']}" if contact else 'Клиент'
+    for r in reversed(rows):
+        with st.chat_message('assistant' if r['sender_role']=='admin' else 'user'):
+            st.caption(('Admin' if r['sender_role']=='admin' else ('Вие' if role=='client' else contact_name))+f" · {r['created_at']:%d.%m.%Y %H:%M}")
+            st.write(r['message'])
+    execute('UPDATE garage_chat_messages SET is_read=TRUE WHERE user_id=%s AND sender_role<>%s AND NOT is_read',(uid,role))
+    with st.form(f'chat_{role}_{uid}',clear_on_submit=True):
+        text=st.text_area('Ново съобщение',max_chars=2000)
+        send=st.form_submit_button('📨 Изпрати',use_container_width=True)
+    if send:
+        if not text.strip():st.warning('Напишете съобщение.');return
+        execute('INSERT INTO garage_chat_messages(user_id,sender_role,message) VALUES(%s,%s,%s)',(uid,role,text.strip()))
+        if role=='client':
+            notify('admin','Ново съобщение в чата','Клиент изпрати съобщение.',target_page='Чат')
+        else:
+            notify('client','Ново съобщение от Admin','Имате нов отговор в чата.',user_id=uid,target_page='Чат с администрацията')
+        st.rerun()
+
+
+def admin_chat():
+    st.subheader('💬 Чат с клиенти')
+    people=fetchall("""SELECT u.id,u.first_name,u.last_name,u.phone,
+       COUNT(m.id) FILTER(WHERE m.sender_role='client' AND NOT m.is_read) unread,
+       MAX(m.created_at) last_message FROM users u LEFT JOIN garage_chat_messages m ON m.user_id=u.id
+       GROUP BY u.id ORDER BY unread DESC,last_message DESC NULLS LAST,u.first_name""")
+    if not people:st.info('Няма регистрирани клиенти.');return
+    labels={f"{'🔴 ' if u['unread'] else ''}{u['first_name']} {u['last_name']} · {u['phone']} · #{u['id']}":u for u in people}
+    chosen=st.selectbox('Избери клиент',list(labels))
+    chat_thread(labels[chosen]['id'],'admin')
+
+
+@st.fragment(run_every='30s')
+def admin_calendar():
+    st.markdown('### 📅 Календар на заетостта')
+    today=date.today();a,b=st.columns(2)
+    month=a.selectbox('Месец',range(1,13),index=today.month-1,key='cal_month')
+    year=int(b.number_input('Година',2020,2100,today.year,key='cal_year'))
+    first=date(year,month,1);last=date(year,month,calendar.monthrange(year,month)[1])
+    rows=fetchall("""SELECT reservation_date,start_time,end_time,status FROM reservations
+      WHERE reservation_date BETWEEN %s AND %s AND status NOT IN ('Отказана','Анулирана')""",(first,last))
+    byday={}
+    for r in rows:byday.setdefault(r['reservation_date'],[]).append(r)
+    st.caption('🟢 Свободен ден · 🔴 Има потвърдена резервация · 🟠 Има чакаща резервация. Натисни ден за часовете.')
+    for c,label in zip(st.columns(7),['Пн','Вт','Ср','Чт','Пт','Сб','Нд']):c.markdown(f'**{label}**')
+    for week in calendar.Calendar().monthdatescalendar(year,month):
+        for c,d in zip(st.columns(7),week):
+            if d.month!=month:c.write(' ');continue
+            r=byday.get(d,[])
+            color='🟠' if any(x['status']=='Очаква потвърждение' for x in r) else '🔴' if r else '🟢'
+            if c.button(f'{color} {d.day}',key=f'cal_{d}',use_container_width=True):
+                st.session_state.cal_day=d.isoformat();st.rerun()
+    chosen=date.fromisoformat(st.session_state.get('cal_day',first.isoformat()))
+    if not first<=chosen<=last:chosen=first
+    st.markdown(f'**Часове за {chosen:%d.%m.%Y}**')
+    start=datetime.combine(chosen,datetime.strptime(setting('open_hour','09:00'),'%H:%M').time())
+    finish=datetime.combine(chosen,datetime.strptime(setting('close_hour','18:00'),'%H:%M').time())
+    step=max(30,int(setting('slot_minutes','60')))
+    for i in range(48):
+        end=start+timedelta(minutes=step)
+        if end>finish:break
+        matches=[r for r in byday.get(chosen,[]) if r['start_time']<end.time() and r['end_time']>start.time()]
+        state='🟠 Очаква' if any(x['status']=='Очаква потвърждение' for x in matches) else '🔴 Зает' if matches else '🟢 Свободен'
+        st.caption(f'{start:%H:%M}–{end:%H:%M} · {state}')
+        start=end
+
 
 def expire_stale_parts_requests():
     expired = []
@@ -1184,19 +1265,21 @@ def client_panel():
         ("📅 Запази час", "Запази час"),
         ("🧾 Моите резервации", "Моите резервации"),
         ("🛠 Технически проблем", "Технически проблем"),
+        ("💬 Чат с Admin", "Чат с администрацията"),
     ]
-    nav_columns = st.columns(5)
-    for column, (label, page_name) in zip(nav_columns, nav_items):
-        with column:
-            if st.button(
-                label,
-                key="client_nav_autodoc" if page_name == "Помощ от AUTODOC" else f"client_nav_{page_name}",
-                use_container_width=True,
-                type="primary" if st.session_state.client_page == page_name else "secondary",
-            ):
-                st.session_state.client_page = page_name
-                st.rerun()
-
+    # Two rows of three buttons remain usable on a phone.
+    for start in range(0,len(nav_items),3):
+        nav_columns=st.columns(3)
+        for column,(label,page_name) in zip(nav_columns,nav_items[start:start+3]):
+            with column:
+                if st.button(
+                    label,
+                    key="client_nav_autodoc" if page_name == "Помощ от AUTODOC" else f"client_nav_{page_name}",
+                    use_container_width=True,
+                    type="primary" if st.session_state.client_page == page_name else "secondary",
+                ):
+                    st.session_state.client_page = page_name
+                    st.rerun()
     with st.sidebar:
         st.write(f"**{user['first_name']} {user['last_name']}**")
         if st.button("🏠 Начало", key="sidebar_home", use_container_width=True):
@@ -1211,6 +1294,8 @@ def client_panel():
     if st.session_state.get("client_flash"):
         st.success(st.session_state.pop("client_flash"))
 
+    client_unread=fetchone("SELECT COUNT(*) c FROM garage_chat_messages WHERE user_id=%s AND sender_role='admin' AND NOT is_read",(user['id'],))['c']
+    if client_unread:st.info(f'💬 Имате {client_unread} непрочетени съобщения от Admin.')
     # Камбанката е видима във всяка секция на клиентския профил.
     notification_center("client",user["id"])
     render_push_opt_in("client",user["id"])
@@ -1227,6 +1312,9 @@ def client_panel():
         history(user["id"])
     elif page == "Технически проблем":
         technical_issue(user["id"])
+    elif page == 'Чат с администрацията':
+        st.subheader('💬 Чат с Admin')
+        chat_thread(user['id'],'client')
     else:
         st.subheader("Моят профил")
         st.write(f"**Име:** {user['first_name']} {user['last_name']}")
@@ -1235,9 +1323,10 @@ def client_panel():
 
 def admin_reservations():
     expire_stale_parts_requests()
+    admin_calendar()
     st.subheader("Мониторинг на резервациите")
     statuses=["Очаква потвърждение","Потвърдена","Отказана","Завършена"]
-    selected=st.multiselect("Статус",statuses,default=statuses[:2])
+    selected=st.multiselect("Покажи",statuses[:2],default=statuses[:2])
     rows=fetchall("""SELECT r.*,u.first_name,u.last_name,u.phone, GREATEST(1, CEIL(EXTRACT(EPOCH FROM (r.end_time-r.start_time))/3600.0)) * %s AS duration_fee FROM reservations r JOIN users u ON u.id=r.user_id
                      WHERE r.status NOT IN ('Завършена','Отказана','Анулирана') ORDER BY r.reservation_date,r.start_time""",(reservation_fee(),))
     rows=[r for r in rows if not selected or r["status"] in selected]
@@ -1307,35 +1396,45 @@ def admin_reservations():
                 st.session_state.admin_flash=f"Резервация #{r['id']} е обновена."; st.rerun()
 
 def admin_archive():
-    st.subheader("Архив")
-    a,b=st.columns(2); d1=a.date_input("От",date.today()-timedelta(days=90)); d2=b.date_input("До",date.today())
-    rows=fetchall("""SELECT r.*,u.first_name,u.last_name,u.phone FROM reservations r JOIN users u ON u.id=r.user_id
-                   WHERE reservation_date BETWEEN %s AND %s AND status IN ('Завършена','Отказана') ORDER BY reservation_date DESC,start_time DESC""",(d1,d2))
-    st.metric("Архивирани",len(rows))
-    for r in rows:
-        with st.expander(
-            f"{r['status']} • {r['reservation_date']} "
-            f"{r['start_time'].strftime('%H:%M')}–{r['end_time'].strftime('%H:%M')} • "
-            f"{r['first_name']} {r['last_name']}"
-        ):
-            st.write("**Телефон:**",r["phone"]); st.write("**Оферта:**",r.get("parts_offer") or "—"); st.write("**Решение:**",r.get("customer_parts_decision") or "—"); st.write("**Коментар:**",r.get("customer_parts_comment") or "—")
-
-
-    st.markdown("### Решени технически сигнали")
-    solved_issues = fetchall("""SELECT t.*,u.first_name,u.last_name FROM technical_issues t
-                              JOIN users u ON u.id=t.user_id
-                              WHERE t.status='Решено'
-                              ORDER BY t.id DESC""")
-    if not solved_issues:
-        st.info("Няма решени технически сигнали.")
-    for issue in solved_issues:
-        with st.expander(f"Решено • #{issue['id']} • {issue['category']} • {issue['first_name']} {issue['last_name']}"):
-            st.write(issue["description"])
-            st.caption(f"Създадено: {issue['created_at'].strftime('%d.%m.%Y %H:%M')}")
+    st.subheader('📁 Архив')
+    a,b=st.columns(2)
+    d1=a.date_input('От',date.today()-timedelta(days=3650),key='archive_from')
+    d2=b.date_input('До',date.today(),key='archive_to')
+    if d2<d1:st.warning('Провери датите.');return
+    kind=st.radio('Тип', ['Резервации','Технически сигнали'],horizontal=True)
+    if kind=='Резервации':
+        flt=st.selectbox('Статус',['Всички','Завършена','Отказана','Анулирана'])
+        rows=fetchall("""SELECT r.*,u.first_name,u.last_name,u.phone FROM reservations r JOIN users u ON u.id=r.user_id
+          WHERE reservation_date BETWEEN %s AND %s AND status IN ('Завършена','Отказана','Анулирана')
+          AND (%s='Всички' OR status=%s) ORDER BY reservation_date DESC,start_time DESC""",(d1,d2,flt,flt))
+        st.metric('Резервации',len(rows))
+        for r in rows:
+            with st.expander(f"✅ {r['status']} · #{r['id']} · {r['reservation_date']} · {r['first_name']} {r['last_name']}",expanded=False):
+                st.write(f"{r['start_time']:%H:%M}–{r['end_time']:%H:%M}")
+                st.write('Телефон:',r['phone']);st.write('Статус части:',r.get('parts_status') or '—')
+                st.write('Коментар:',r.get('customer_parts_comment') or '—')
+    else:
+        flt=st.selectbox('Категория',['Всички','Подемник','Инструменти','Врата / smart lock','Осветление','Друго'])
+        rows=fetchall("""SELECT t.*,u.first_name,u.last_name FROM technical_issues t JOIN users u ON u.id=t.user_id
+          WHERE t.status='Решено' AND t.created_at::date BETWEEN %s AND %s
+          AND (%s='Всички' OR t.category=%s) ORDER BY t.created_at DESC""",(d1,d2,flt,flt))
+        st.metric('Решени сигнали',len(rows))
+        for r in rows:
+            with st.expander(f"✅ #{r['id']} · {r['category']} · {r['first_name']} {r['last_name']}",expanded=False):
+                st.write(r['description'])
 
 
 def admin_statistics():
     st.subheader("Статистика")
+    mode=st.radio('Раздел',['Резервации','Регистрирани потребители'],horizontal=True)
+    if mode=='Регистрирани потребители':
+        users=fetchall('SELECT first_name,last_name,email,phone,created_at FROM users ORDER BY created_at DESC')
+        st.metric('Регистрирани потребители',len(users))
+        q=st.text_input('🔎 Търсене по име, имейл или телефон').strip().casefold()
+        filtered=[u for u in users if q in f"{u['first_name']} {u['last_name']} {u.get('email') or ''} {u['phone']}".casefold()]
+        st.dataframe([{'Име':f"{u['first_name']} {u['last_name']}",'Имейл':u.get('email') or '—',
+          'Телефон':u['phone'],'Регистрация':u['created_at'].strftime('%d.%m.%Y %H:%M')} for u in filtered],hide_index=True,use_container_width=True)
+        return
     a,b=st.columns(2); d1=a.date_input("Период от",date.today()-timedelta(days=30),key="sf"); d2=b.date_input("Период до",date.today(),key="st")
     q=fetchone("""SELECT COUNT(*) total,COUNT(*) FILTER(WHERE status='Потвърдена') confirmed,
       COUNT(*) FILTER(WHERE status='Завършена') completed,COUNT(*) FILTER(WHERE status='Отказана') cancelled,
@@ -1390,8 +1489,10 @@ def admin_panel():
     with st.sidebar:
         page = st.radio(
             "Админ меню",
-            ["Табло", "Резервации", "Архив", "Статистика", "Технически сигнали", "Видео съдържание", "Помощ AUTODOC", "Финанси", "Настройки"],
+            ["Табло", "Резервации", "Архив", "Статистика", "Чат", "Технически сигнали", "Видео съдържание", "Помощ AUTODOC", "Финанси", "Настройки"],
         )
+        unread=fetchone("SELECT COUNT(*) c FROM garage_chat_messages WHERE sender_role='client' AND NOT is_read")['c']
+        if unread:st.warning(f'💬 {unread} непрочетени съобщения')
         st.caption("🔒 Стабилна сесия: входът се пази до 7 дни")
         if st.button("Изход"):
             logout()
@@ -1402,15 +1503,6 @@ def admin_panel():
     # Камбанката е видима във всяка секция на Admin профила.
     notification_center("admin")
     render_push_opt_in("admin")
-    with st.expander('🔔 Диагностика на PUSH'):
-        active=fetchone("SELECT COUNT(*) AS c FROM garage_push_subscriptions WHERE active AND recipient_role='admin'")
-        st.caption(f"Активни администраторски устройства: {active['c']}")
-        if st.button('Изпрати тестов PUSH към администраторските устройства',key='garage_test_admin_push'):
-            result=send_push('admin','Тестово PUSH известие','Проверка от Self-Service Garage.')
-            st.info(f"Опитани: {result['attempted']} · Приети от PUSH услугата: {result['sent']}")
-            for error in result['errors']:st.warning(error)
-
-
     if page == "Табло":
         pending = fetchone("SELECT COUNT(*) AS c FROM reservations WHERE status='Очаква потвърждение'")["c"]
         parts = fetchone("""SELECT COUNT(*) AS c FROM reservations
@@ -1429,6 +1521,8 @@ def admin_panel():
         admin_reservations()
     elif page == "Архив":
         admin_archive()
+    elif page == 'Чат':
+        admin_chat()
     elif page == "Статистика":
         admin_statistics()
     elif page == "Технически сигнали":
