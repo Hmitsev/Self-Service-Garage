@@ -26,7 +26,6 @@ DOC_DIR = UPLOAD_DIR / "documents"
 CLIENT_BG = APP_DIR / "Designer (25).png"
 ADMIN_BG = APP_DIR / "Designer (26).png"
 AUTODOC_LOGO = APP_DIR / "auto.dog.jpg"
-AUTODOC_PARTS_URL = "https://www.autodoc.bg/?_gl=1*eouckk*_up*MQ..*_gs*MQ..&gclid=Cj0KCQiAh9vXBhDKARIsAMooYhfPS_LiTItsQeNDS0sJyvrEc_2SxL3II1WIqwrIbK1zcTlv00Gl1fMaAiDZEALw_wcB&gbraid=0AAAAAoWFwrdC3XBhKR6uCiRvUSaypUd-l"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip().strip('"').strip("'")
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip().strip('"').strip("'")
@@ -226,7 +225,7 @@ def init_db():
                 "youtube_1": "", "youtube_2": "", "youtube_3": "",
                 "help_oil": "", "help_filters": "", "help_brakes": "",
                 "help_interior": "", "help_exterior": "", "help_spark_plugs": "",
-                "autodoc_channel": "", "autodoc_parts": AUTODOC_PARTS_URL,
+                "autodoc_channel": "",
                 "slot_minutes": "60", "open_hour": "09:00", "close_hour": "18:00", "reservation_fee": "20.00",
                 "admin_pin_hash": hash_value(os.getenv("ADMIN_PIN", "2468")),
             }
@@ -238,6 +237,11 @@ def init_db():
             if cur.fetchone():
                 cur.execute("UPDATE settings SET value='12.00' WHERE key='reservation_fee' AND value='20.00'")
             cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS admin_created BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS pin_issued_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS parts_payment_status TEXT NOT NULL DEFAULT 'unpaid'")
+            cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS parts_paid_at TIMESTAMPTZ")
+            cur.execute("ALTER TABLE reservations ADD COLUMN IF NOT EXISTS parts_paid_amount NUMERIC(12,2)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_garage_pin_issued ON reservations(door_pin,pin_issued_at)")
 
 
 def setting(key, fallback=""):
@@ -295,25 +299,30 @@ def apply_style():
         div[data-testid="stForm"] button {{width:100%!important;min-height:48px!important;}}
         div[data-testid="stTabs"] button {{min-width:0!important;white-space:normal!important;}}
       }}
-    /* Client navigation buttons */
-    div[data-testid="stHorizontalBlock"] .stButton > button {{
-        width:100%; min-height:54px; border-radius:14px;
-        border:1px solid #ff4242;
-        background:linear-gradient(135deg,#720000,#d01010 55%,#8b0000);
-        color:white; font-weight:800;
-        box-shadow:0 8px 20px rgba(180,0,0,.28);
-    }}
-    div[data-testid="stHorizontalBlock"] .stButton > button:hover {{
-        border-color:#ff8585;
-        background:linear-gradient(135deg,#970000,#ef2424 55%,#a00000);
-        color:white; transform:translateY(-1px);
-    }}
-    div[data-testid="stHorizontalBlock"] .stButton > button[kind="primary"] {{
-        border-color:#43e47c;
-        background:linear-gradient(135deg,#086b30,#16a34a 55%,#08732f);
-        color:white;
-        box-shadow:0 8px 22px rgba(22,163,74,.38);
-    }}
+      @media(max-width:700px) {{
+        div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-client_nav_"]) {{
+          display:grid!important;grid-template-columns:minmax(0,1fr) minmax(0,1fr)!important;gap:8px!important;
+        }}
+        div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-client_nav_"]) > div[data-testid="stColumn"] {{
+          min-width:0!important;width:100%!important;flex:none!important;
+        }}
+      }}
+      /* Client menu: compact two-column buttons */
+      div[class*="st-key-client_nav_"] button {{
+          width:100%!important;min-height:48px!important;padding:7px 6px!important;
+          font-size:clamp(.72rem,2.8vw,.95rem)!important;line-height:1.15!important;
+          white-space:normal!important;border-radius:12px!important;
+          border:1px solid rgba(240,90,90,.65)!important;
+          background:linear-gradient(135deg,rgba(91,13,13,.82),rgba(138,18,18,.84))!important;
+          color:#fff!important;box-shadow:0 4px 12px #0004!important;
+      }}
+      div[class*="st-key-client_nav_"] button[kind="primary"] {{
+          background:linear-gradient(135deg,rgba(6,92,48,.85),rgba(17,128,65,.9))!important;
+          border-color:#43e47c!important;
+      }}
+      @media(max-width:700px) {{
+          div[class*="st-key-client_nav_"] button {{min-height:46px!important;padding:5px 3px!important;}}
+      }}
     </style>""", unsafe_allow_html=True)
 
 def user_by_phone(phone):
@@ -618,16 +627,16 @@ def expire_stale_parts_requests():
     expired = []
     with db() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("""UPDATE reservations SET status='Анулирана',parts_status='Изтекла заявка'
-                WHERE wants_parts=TRUE AND payment_status<>'paid' AND expires_at IS NOT NULL
-                AND expires_at<NOW() AND status<>'Анулирана'
+            cur.execute("""UPDATE reservations SET parts_status='Изтекла заявка',expires_at=NULL
+                WHERE wants_parts=TRUE AND parts_payment_status<>'paid' AND expires_at IS NOT NULL
+                AND expires_at<NOW() AND status NOT IN ('Анулирана','Отказана','Завършена')
                 AND parts_status IN ('Очаква преглед','Оферта изпратена','Избор от клиента','Изборът е потвърден')
                 RETURNING id,user_id""")
             expired=cur.fetchall()
     for row in expired:
-        notify('client','Изтекла заявка',f"Резервация #{row['id']} е анулирана след изтичане на срока.",
+        notify('client','Изтекла заявка',f"Резервация #{row['id']} има изтекла заявка за части. Часът остава потвърден.",
             user_id=row['user_id'],target_page='Моите резервации',reservation_id=row['id'])
-        notify('admin','Изтекла заявка',f"Резервация #{row['id']} е анулирана след изтичане на срока.",
+        notify('admin','Изтекла заявка',f"Резервация #{row['id']} има изтекла заявка за части. Часът остава потвърден.",
             target_page='Резервации',reservation_id=row['id'])
 
 def reservation_fee():
@@ -709,11 +718,12 @@ def logout():
 def register_view():
     st.subheader("Бърза регистрация")
     with st.form("register_form"):
-        c1, c2 = st.columns(2)
-        first = c1.text_input("Име *"); last = c2.text_input("Фамилия *")
-        phone = c1.text_input("Телефон *"); email = c2.text_input("Имейл")
-        password = c1.text_input("Парола *", type="password")
-        password2 = c2.text_input("Повтори паролата *", type="password")
+        first = st.text_input("Име *")
+        last = st.text_input("Фамилия *")
+        phone = st.text_input("Телефон *")
+        email = st.text_input("Имейл")
+        password = st.text_input("Парола *", type="password")
+        password2 = st.text_input("Повтори паролата *", type="password")
         submitted = st.form_submit_button("Създай профил", use_container_width=True)
     if submitted:
         if not all([first.strip(), last.strip(), phone.strip(), password]): st.error("Попълни всички задължителни полета.")
@@ -948,15 +958,8 @@ def autodoc_help():
     url = setting(key, "").strip()
     if url: st.video(url)
     else: st.info("За тази категория все още няма добавено видео.")
-    st.markdown("### Не намирате подходящата секция?")
-    st.write("Посетете канала на AUTODOC и потърсете конкретен ремонт за вашия автомобил.")
-    channel = setting("autodoc_channel", "").strip()
-    parts = setting("autodoc_parts", "").strip() or AUTODOC_PARTS_URL
-    c1, c2 = st.columns(2)
-    if channel: c1.link_button("▶️ Отвори канала на AUTODOC", channel, use_container_width=True)
-    else: c1.info("Линкът към канала ще бъде добавен от администратора.")
-    if parts: c2.link_button("🛒 Намери части в AUTODOC", parts, use_container_width=True)
-    else: c2.info("Линкът към сайта за части ще бъде добавен от администратора.")
+    channel=setting('autodoc_channel','').strip()
+    if channel:st.link_button('▶️ AUTODOC видео канал',channel,use_container_width=True)
 
 def new_reservation(user_id):
     st.subheader("Визуален календар за резервации")
@@ -1015,87 +1018,74 @@ def new_reservation(user_id):
         st.session_state.pending_slot = (selected.isoformat(), start_value, end_value, duration_slots)
     if "pending_slot" not in st.session_state: return
     day_value, pending_start, pending_end, pending_duration = st.session_state.pending_slot
-    st.markdown('<div class="notice">Заявка за части, които да ви очакват в сервиза, се подава минимум 1 ден предварително.</div>', unsafe_allow_html=True)
-    st.markdown("### Желаете ли да закупите части, които да ви очакват в сервиза?")
-    if "parts_purchase_choice" not in st.session_state:
-        st.session_state.parts_purchase_choice = "reservation_only"
-    choice_cols = st.columns(3)
-    with choice_cols[0]:
-        if st.button("Само резервация", key="choice_reservation_only", use_container_width=True,
-                     type="primary" if st.session_state.parts_purchase_choice == "reservation_only" else "secondary"):
-            st.session_state.parts_purchase_choice = "reservation_only"
-            st.session_state.show_direct_payment = True
-            st.rerun()
-    with choice_cols[1]:
-        if st.button("Искам да закупя от AUTODOC", key="choice_autodoc", use_container_width=True,
-                     type="primary" if st.session_state.parts_purchase_choice == "autodoc" else "secondary"):
-            st.session_state.parts_purchase_choice = "autodoc"; st.rerun()
-    with choice_cols[2]:
-        if st.button("Желая части да ме очакват в сервиза", key="choice_parts_waiting", use_container_width=True,
-                     type="primary" if st.session_state.parts_purchase_choice == "parts_waiting" else "secondary"):
-            st.session_state.parts_purchase_choice = "parts_waiting"; st.rerun()
-    wants_parts_choice = st.session_state.parts_purchase_choice == "parts_waiting"
-    autodoc_choice = st.session_state.parts_purchase_choice == "autodoc"
-    if wants_parts_choice:
-        st.success("Избрано: заявка за части към сервиза. Часът се пази временно и очаква обратна връзка от администрацията. На този етап не се взима плащане.")
-    elif autodoc_choice:
-        st.info("Тази опция е само информативна и препраща към сайта на AUTODOC. Тук не се създава и не се запазва резервация.")
-        st.warning("AUTODOC изисква регистрация. Преди да запазите отделно час в сервиза, проверете кога ще пристигнат закупените части.")
-        read_autodoc = st.checkbox("Прочетох информацията и разбирам, че трябва да знам датата на доставка.", key="autodoc_terms_read")
-        autodoc_url = setting("autodoc_parts", "").strip() or AUTODOC_PARTS_URL
-        if read_autodoc:
-            st.link_button("Отиди директно в AUTODOC", autodoc_url, use_container_width=True)
+    booking_fee=reservation_fee()*max(1,pending_duration)
+    st.markdown(f'### Потвърждение: {day_value}, {pending_start}–{pending_end}')
+    st.caption(f'{pending_duration} × {reservation_fee():.2f} € = {booking_fee:.2f} €')
+    st.warning('Плащането с карта все още е тестово. Не се извършва реална транзакция.')
+    if st.button('✅ Потвърди резервацията',type='primary',use_container_width=True,key='client_confirm_booking'):
+        day=date.fromisoformat(day_value)
+        begin=datetime.strptime(pending_start,'%H:%M').time()
+        finish=datetime.strptime(pending_end,'%H:%M').time()
+        with db() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute('SELECT pg_advisory_xact_lock(%s)',(int(day.strftime('%Y%m%d')),))
+                cur.execute("""SELECT id FROM reservations WHERE reservation_date=%s
+                    AND status NOT IN ('Отказана','Анулирана') AND start_time<%s AND end_time>%s LIMIT 1""",(day,finish,begin))
+                if cur.fetchone():
+                    st.error('Избраният период вече е зает. Изберете друг час.');return
+                pin=generate_door_pin(cur)
+                cur.execute("""INSERT INTO reservations(user_id,reservation_date,start_time,end_time,
+                    wants_parts,parts_status,door_pin,pin_issued_at,final_amount,payment_status,
+                    payment_method,paid_at,test_payment,payment_due_type,status)
+                    VALUES(%s,%s,%s,%s,FALSE,NULL,%s,NOW(),%s,'paid','card',NOW(),TRUE,'reservation','Потвърдена') RETURNING id""",
+                    (user_id,day,begin,finish,pin,booking_fee))
+                rid=cur.fetchone()['id']
+        notify('admin','Нова резервация',f'Резервация #{rid} за {day:%d.%m.%Y}, {pending_start}–{pending_end}. PIN: {pin}',target_page='Резервации',reservation_id=rid)
+        notify('client','🔑 PIN за сервиза',f'Вашият PIN е {pin}. Резервация #{rid}: {day:%d.%m.%Y}, {pending_start}–{pending_end}. Кодът трябва да бъде активиран от администратора в електронната брава.',user_id=user_id,target_page='Моите резервации',reservation_id=rid)
+        for key in ['pending_slot','slot_start_index','slot_end_index']:st.session_state.pop(key,None)
+        st.session_state.client_flash=f'Резервация #{rid} е потвърдена. Вашият PIN за вратата е {pin}. Администраторът ще го активира в системата на бравата.'
+        st.rerun()
+
+
+def generate_door_pin(cur):
+    # Random 4-digit codes, not reused for 60 days, including concurrently booked slots.
+    cur.execute("SELECT door_pin FROM reservations WHERE pin_issued_at>=NOW()-INTERVAL '60 days' AND door_pin IS NOT NULL")
+    used={str(row['door_pin']) for row in cur.fetchall()}
+    available=[str(i) for i in range(1000,10000) if str(i) not in used]
+    if not available:raise RuntimeError('Няма свободни PIN кодове в 60-дневния период.')
+    return secrets.choice(available)
+
+
+def client_parts_request(user_id):
+    st.subheader('🧰 Заявка за части')
+    rows=fetchall("""SELECT id,reservation_date,start_time,end_time,wants_parts,parts_status,status
+        FROM reservations WHERE user_id=%s AND status NOT IN ('Отказана','Анулирана','Завършена')
+        ORDER BY reservation_date,start_time""",(user_id,))
+    if not rows:st.info('Първо запазете час от календара.');return
+    options={f"#{r['id']} · {r['reservation_date']:%d.%m.%Y} · {r['start_time']:%H:%M}–{r['end_time']:%H:%M}":r for r in rows}
+    chosen=st.selectbox('Изберете датата и часа на вашата резервация',list(options),key='parts_for_booking')
+    r=options[chosen]
+    if r['wants_parts']:
+        st.info(f"Вече има заявка за части към тази резервация. Статус: {r.get('parts_status') or 'Очаква преглед'}")
+        st.caption('Офертата и следващите действия се обработват в „Моите резервации“.')
         return
-    else:
-        st.info(f"Избрано: само резервация. След изпращане ще платите тестово таксата за часа: {reservation_fee():.2f} €.")
-    parts_comment = ""; vin = ""; doc_path = None; valid_parts = True
-    if wants_parts_choice:
-        reservation_dt = datetime.combine(date.fromisoformat(day_value), datetime.strptime(pending_start, "%H:%M").time())
-        if reservation_dt < datetime.now() + timedelta(days=1):
-            st.error("За заявка с части изберете период поне 1 ден напред."); valid_parts = False
-        parts_selected = parts_order_builder()
-        parts_comment = "\n".join(parts_selected)
-        vin = st.text_input("Номер на рама (VIN)", max_chars=17, help="Въведете 17-символен VIN или приложете снимка на талона.").upper().strip()
-        add_doc = st.checkbox("📷 Добави снимка на талона")
-        if add_doc:
-            source = st.radio("Как желаете да добавите талона?", ["Снимай с камера", "Качи готов файл"], horizontal=True, key="registration_document_source")
-            document_file = st.camera_input("Снимай талона", key="registration_doc_camera") if source == "Снимай с камера" else st.file_uploader("Качи снимка или PDF", type=["jpg","jpeg","png","pdf"], key="registration_doc_upload")
-            if document_file: doc_path = save_upload(document_file, DOC_DIR, "talon"); st.success("Талонът е приложен успешно.")
-    booking_fee = reservation_fee() * max(1, pending_duration)
-    direct_payment = (not wants_parts_choice and not autodoc_choice and st.session_state.get("show_direct_payment"))
-    if direct_payment:
-        st.markdown(f"### Сума за плащане: {booking_fee:.2f} €")
-        st.caption(f"{pending_duration} час(а) × {reservation_fee():.2f} €")
-        st.warning("Тестов режим: плащането ще бъде отчетено като получено, без реална картова транзакция.")
-    final_button_label = "💳 Потвърди часа и плати с карта" if direct_payment else "Потвърди и изпрати заявката"
-    if st.button(final_button_label, use_container_width=True, disabled=not valid_parts, type="primary" if direct_payment else "secondary"):
-        wants_parts = wants_parts_choice
-        if wants_parts and not parts_comment.strip(): st.error("Добавете поне един продукт в поръчката."); return
-        if wants_parts and len(vin) != 17 and not doc_path: st.error("Въведете 17-символен VIN или приложете талона."); return
-        reservation_date = date.fromisoformat(day_value)
-        start_time_db = datetime.strptime(pending_start, "%H:%M").time(); end_time_db = datetime.strptime(pending_end, "%H:%M").time()
-        overlap = fetchone("""SELECT id FROM reservations WHERE reservation_date=%s AND status NOT IN ('Отказана','Анулирана') AND start_time < %s AND end_time > %s LIMIT 1""", (reservation_date,end_time_db,start_time_db))
-        if overlap: st.error("Избраният период вече съдържа зает час."); st.session_state.pop("pending_slot",None); return
-        try:
-            created=execute("""INSERT INTO reservations(user_id,reservation_date,start_time,end_time,wants_parts,parts_comment,vin,registration_doc,parts_status,expires_at,payment_due_type,final_amount,payment_status,payment_method,paid_at,test_payment,status)
-                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN NOW()+INTERVAL '3 hours' ELSE NULL END,%s,%s,%s,%s,CASE WHEN %s THEN NOW() ELSE NULL END,%s,%s)
-                       RETURNING id""",
-                    (user_id,reservation_date,start_time_db,end_time_db,wants_parts,parts_comment,vin,doc_path,
-                     "Очаква преглед" if wants_parts else None,wants_parts,
-                     "parts" if wants_parts else "reservation",
-                     None if wants_parts else booking_fee,
-                     "unpaid" if wants_parts else "paid",
-                     None if wants_parts else "card",
-                     not wants_parts,
-                     not wants_parts,
-                     "Очаква потвърждение" if wants_parts else "Потвърдена"),True)
-            reservation_id=created["id"]
-            notify("admin","Нова резервация",f"Нова резервация #{reservation_id} за {reservation_date} от {pending_start} до {pending_end}.",target_page="Резервации",reservation_id=reservation_id)
-            for key in ["pending_slot","slot_start_index","slot_end_index","parts_purchase_choice","show_direct_payment"]: st.session_state.pop(key,None)
-            st.session_state.client_flash=(f"Заявката за части и часът са изпратени. Часът е временно запазен за 3 часа и очаква обратна връзка от администрацията." if wants_parts else f"Тестовото плащане е отчетено. Часът за {day_value}, {pending_start}–{pending_end} е потвърден.")
-            st.rerun()
-        except IntegrityError:
-            st.error("Началният час току-що е резервиран. Изберете друг период.")
+    if datetime.combine(r['reservation_date'],r['start_time'])<datetime.now()+timedelta(days=1):
+        st.warning('Заявка за части се подава минимум 1 ден преди резервацията.');return
+    parts=parts_order_builder()
+    vin=st.text_input('VIN (17 символа)',max_chars=17,key='parts_vin').upper().strip()
+    doc=st.file_uploader('Снимка на талон или PDF',type=['jpg','jpeg','png','pdf'],key='parts_doc')
+    if st.button('📨 Изпрати заявка за части',type='primary',use_container_width=True,key='parts_submit'):
+        if not parts:st.error('Изберете поне един артикул.');return
+        if len(vin)!=17 and not doc:st.error('Въведете VIN или приложете талон.');return
+        path=save_upload(doc,DOC_DIR,'talon') if doc else None
+        result=execute("""UPDATE reservations SET wants_parts=TRUE,parts_comment=%s,vin=%s,
+            registration_doc=%s,parts_status='Очаква преглед',expires_at=NULL
+            WHERE id=%s AND user_id=%s AND wants_parts=FALSE RETURNING id""",
+            ('\n'.join(parts),vin,path,r['id'],user_id),True)
+        if not result:st.error('Заявката вече е подадена.');return
+        notify('admin','Нова заявка за части',f'Части за резервация #{r["id"]}, {r["reservation_date"]:%d.%m.%Y}.',target_page='Резервации',reservation_id=r['id'])
+        st.session_state.client_flash='Заявката за части е изпратена. Резервацията остава потвърдена.'
+        st.rerun()
 
 def history(user_id):
     expire_stale_parts_requests()
@@ -1106,9 +1096,8 @@ def history(user_id):
         day=r["reservation_date"].isoformat(); start_hour=r["start_time"].strftime("%H:%M"); end_hour=r["end_time"].strftime("%H:%M")
         status_icon = "🟠" if r["status"]=="Очаква потвърждение" else ("🟢" if r["status"]=="Потвърдена" else "⚪")
         with st.expander(f"{status_icon} {day} • {start_hour}–{end_hour} • {r['status']}"):
-            if r["status"]=="Анулирана" and r.get("parts_status")=="Изтекла заявка":
-                st.error("Заявката е изтекла поради липса на действие в рамките на 3 часа. Часът отново е свободен.")
-                continue
+            if r.get("parts_status")=="Изтекла заявка":
+                st.warning("Заявката за части е изтекла. Резервацията на сервизния пост остава активна.")
             st.write("**Заявка за части:**","Да" if r["wants_parts"] else "Не")
             if r.get("parts_status"): st.write("**Статус части:**",r["parts_status"])
             if r.get("expires_at") and r.get("payment_status") != "paid" and r.get("parts_status") in ["Очаква преглед","Оферта изпратена","Избор от клиента","Изборът е потвърден"]:
@@ -1148,7 +1137,7 @@ def history(user_id):
                     elif chosen and no_parts: st.error("Изберете артикули или отказ от всички части, но не и двете.")
                     else:
                         if no_parts:
-                            execute("""UPDATE reservations SET selected_items_json='[]',selected_items_total=0,customer_parts_decision='Отказвам частите',customer_parts_comment=%s,customer_selection_at=NOW(),customer_parts_responded_at=NOW(),parts_status='Без избрани части',payment_due_type='reservation',final_amount=%s,expires_at=NULL WHERE id=%s AND user_id=%s""",(comment.strip() or None,float(r.get("duration_fee") or reservation_fee()),r["id"],user_id))
+                            execute("""UPDATE reservations SET selected_items_json='[]',selected_items_total=0,customer_parts_decision='Отказвам частите',customer_parts_comment=%s,customer_selection_at=NOW(),customer_parts_responded_at=NOW(),parts_status='Без избрани части',payment_due_type='reservation',expires_at=NULL WHERE id=%s AND user_id=%s""",(comment.strip() or None,r["id"],user_id))
                             notify("admin","Клиентът отказа частите",f"Резервация #{r['id']}: клиентът не желае артикули от офертата.",target_page="Резервации",reservation_id=r["id"]); st.session_state.client_flash="Отказахте частите. Вече можете да платите само заявения час."
                         else:
                             execute("""UPDATE reservations SET selected_items_json=%s,selected_items_total=%s,customer_parts_decision='Изпратен избор',customer_parts_comment=%s,customer_selection_at=NOW(),customer_parts_responded_at=NOW(),parts_status='Избор от клиента',expires_at=NOW()+INTERVAL '3 hours' WHERE id=%s AND user_id=%s""",(json.dumps(chosen,ensure_ascii=False),total,comment.strip() or None,r["id"],user_id))
@@ -1157,24 +1146,25 @@ def history(user_id):
             elif r.get("parts_status")=="Избор от клиента":
                 st.warning("Изборът е изпратен и очаква потвърждение от администрацията. Плащане още не се изисква.")
             elif r.get("parts_status")=="Изборът е потвърден":
-                st.success("🔔 Администрацията потвърди избраните артикули. Офертата и часът са готови за общо плащане.")
+                st.success("🔔 Администрацията потвърди избраните артикули. Офертата за части е готова за отделно плащане.")
                 for x in selected_items: st.write(f"• {x.get('article')} · {x.get('qty')} бр. × {float(x.get('price',0)):.2f} €")
                 st.write(f"**Части:** {float(r.get('selected_items_total') or 0):.2f} €")
-                st.write(f"**Такса за резервираното време:** {float(r.get('duration_fee') or reservation_fee()):.2f} €")
+                
             elif r.get("parts_status")=="Без избрани части":
-                st.info("Не са избрани части. Дължи се само таксата за заявения час.")
-            if r.get("payment_status")=="paid":
+                st.info("Не са избрани части. Резервацията остава непроменена.")
+            if r.get('parts_status')!='Изборът е потвърден':
                 st.success('🎁 Free резервация' if r.get('payment_method')=='free' else (f"✅ Платено по банка: {float(r.get('final_amount') or 0):.2f} €" if r.get('payment_method')=='bank' else f"✅ Платено в тестов режим: {float(r.get('final_amount') or 0):.2f} €"))
             else:
-                can_pay = (not r["wants_parts"]) or r.get("parts_status") in ["Изборът е потвърден","Без избрани части"]
+                can_pay = r.get("parts_status")=="Изборът е потвърден"
                 if can_pay:
-                    amount=float(r.get("final_amount") or (reservation_fee() if r.get("payment_due_type")=="reservation" else 0))
+                    amount=float(r.get("selected_items_total") or 0)
                     st.markdown(f"### Сума за плащане: {amount:.2f} €")
                     st.warning("Тестов режим: плащането се отчита като получено, без реална картова транзакция.")
                     if st.button("💳 Плати с карта",key=f"pay_{r['id']}",use_container_width=True,type="primary"):
-                        execute("""UPDATE reservations SET payment_status='paid',payment_method='card',paid_at=NOW(),test_payment=TRUE,status='Потвърдена',expires_at=NULL WHERE id=%s AND user_id=%s""",(r["id"],user_id))
-                        notify("admin","Получено плащане",f"Резервация #{r['id']}: отчетено е тестово плащане {amount:.2f} €.",target_page="Финанси",reservation_id=r["id"]); st.session_state.client_flash=f"Тестовото плащане от {amount:.2f} € е отчетено. Резервацията е потвърдена."
+                        execute("""UPDATE reservations SET parts_payment_status='paid',parts_paid_at=NOW(),parts_paid_amount=%s,parts_status='Частите са платени',expires_at=NULL WHERE id=%s AND user_id=%s""",(amount,r["id"],user_id))
+                        notify("admin","Получено плащане",f"Резервация #{r['id']}: отчетено е тестово плащане {amount:.2f} €.",target_page="Финанси",reservation_id=r["id"]); st.session_state.client_flash=f"Тестовото плащане от {amount:.2f} € е отчетено. Заявката за части е платена."
                         st.rerun()
+            if r.get('parts_payment_status')=='paid':st.success(f"✅ Частите са платени: {float(r.get('parts_paid_amount') or 0):.2f} €")
             if r.get("admin_note"): st.write("**Съобщение от сервиза:**",r["admin_note"])
             if r.get("door_pin"): st.success(f"PIN за вход: {r['door_pin']}")
 
@@ -1313,8 +1303,9 @@ def client_panel():
 
     nav_items = [
         ("🏠 Начало", "Начало"),
-        ("🔧 AUTODOC", "Помощ от AUTODOC"),
+        ("🎬 AUTODOC помощни видеа", "Помощ от AUTODOC"),
         ("📅 Запази час", "Запази час"),
+        ("🧰 Заяви части", "Заяви части"),
         ("🧾 Моите резервации", "Моите резервации"),
         ("🛠 Технически проблем", "Технически проблем"),
         ("💬 Чат с Admin", "Чат с администрацията"),
@@ -1362,6 +1353,8 @@ def client_panel():
         new_reservation(user["id"])
     elif page == "Моите резервации":
         history(user["id"])
+    elif page == "Заяви части":
+        client_parts_request(user["id"])
     elif page == "Технически проблем":
         technical_issue(user["id"])
     elif page == 'Чат с администрацията':
@@ -1421,7 +1414,9 @@ def admin_create_reservation():
                   total if bank_clicked else 0,'bank' if bank_clicked else 'free',
                   'Административна резервация: платена по банка.' if bank_clicked else 'Административна безплатна резервация.'))
             rid=cur.fetchone()['id']
-    notify('client','Нова потвърдена резервация',f'Резервация #{rid} за {day:%d.%m.%Y}, {start_time:%H:%M}–{end_time:%H:%M}.',
+            pin=generate_door_pin(cur)
+            cur.execute('UPDATE reservations SET door_pin=%s,pin_issued_at=NOW() WHERE id=%s',(pin,rid))
+    notify('client','Нова потвърдена резервация',f'Резервация #{rid} за {day:%d.%m.%Y}, {start_time:%H:%M}–{end_time:%H:%M}. PIN: {pin}. Администраторът трябва да активира кода в бравата.',
            user_id=labels[client_label],target_page='Моите резервации',reservation_id=rid)
     st.session_state.admin_flash=f"Резервация #{rid} е записана: {'по банка' if bank_clicked else 'Free'}."
     st.rerun()
@@ -1474,6 +1469,8 @@ def admin_reservations():
                     if art.strip() and price>0: offer_items.append({"article":art.strip(),"qty":int(qty),"price":float(price)})
                 st.markdown(f"### Общо на всички предложени артикули: {sum(x['qty']*x['price'] for x in offer_items):.2f} €")
             note=st.text_area("Съобщение към клиента",value=r.get("admin_note") or "",key=f"note_{r['id']}")
+            if r.get('door_pin'):
+                st.success(f"🔑 Генериран PIN: {r['door_pin']} · {day} {start}–{end}. Въведете го в приложението на електронната брава.")
             pin=st.text_input("PIN",value=r.get("door_pin") or "",key=f"pin_{r['id']}")
             if r["wants_parts"] and r.get("parts_status") in ["Очаква преглед","Оферта изпратена"]:
                 if st.button("📨 Изпрати офертата към клиента",key=f"send_offer_{r['id']}",use_container_width=True,type="primary"):
@@ -1487,8 +1484,8 @@ def admin_reservations():
             if r.get("parts_status")=="Избор от клиента":
                 if st.button("✅ Потвърди избора на клиента",key=f"approve_choice_{r['id']}",use_container_width=True,type="primary"):
                     parts_total=float(r.get("selected_items_total") or 0)
-                    total=parts_total + float(r.get("duration_fee") or reservation_fee())
-                    execute("""UPDATE reservations SET parts_status='Изборът е потвърден',admin_selection_confirmed_at=NOW(),final_amount=%s,payment_due_type='parts_and_reservation',expires_at=NOW()+INTERVAL '3 hours',admin_note=%s WHERE id=%s""",(total,note.strip() or None,r["id"]))
+                    total=parts_total
+                    execute("""UPDATE reservations SET parts_status='Изборът е потвърден',admin_selection_confirmed_at=NOW(),parts_paid_amount=%s,payment_due_type='parts',expires_at=NOW()+INTERVAL '3 hours',admin_note=%s WHERE id=%s""",(total,note.strip() or None,r["id"]))
                     notify("client","Изборът е потвърден",f"Избраните артикули за резервация #{r['id']} са потвърдени. Вече можете да платите.",user_id=r["user_id"],target_page="Моите резервации",reservation_id=r["id"]); st.session_state.admin_flash=f"Изборът на клиента за #{r['id']} е потвърден. Изпратено е известие за плащане."; st.rerun()
             if st.button("Запази статус / PIN / съобщение",key=f"save_meta_{r['id']}",use_container_width=True):
                 execute("UPDATE reservations SET status=%s,admin_note=%s,door_pin=%s WHERE id=%s",(ns,note.strip() or None,pin.strip() or None,r["id"]))
@@ -1553,8 +1550,8 @@ def admin_statistics():
 
 def admin_finance():
     st.subheader("💰 Финанси")
-    paid=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE payment_status='paid'")["total"] or 0)
-    due=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE final_amount IS NOT NULL AND payment_status<>'paid' AND status NOT IN ('Отказана','Анулирана')")["total"] or 0)
+    paid=float(fetchone("SELECT COALESCE(SUM(CASE WHEN payment_status='paid' THEN final_amount ELSE 0 END),0)+COALESCE(SUM(CASE WHEN parts_payment_status='paid' THEN parts_paid_amount ELSE 0 END),0) total FROM reservations")["total"] or 0)
+    due=float(fetchone("SELECT COALESCE(SUM(CASE WHEN payment_status<>'paid' AND status NOT IN ('Отказана','Анулирана') THEN final_amount ELSE 0 END),0)+COALESCE(SUM(CASE WHEN parts_status='Изборът е потвърден' AND parts_payment_status<>'paid' THEN parts_paid_amount ELSE 0 END),0) total FROM reservations")["total"] or 0)
     spent=float(fetchone("SELECT COALESCE(SUM(amount),0) total FROM expenses")["total"] or 0)
     bank=float(fetchone("SELECT COALESCE(SUM(final_amount),0) total FROM reservations WHERE payment_status='paid' AND payment_method='bank'")['total'] or 0)
     free_count=int(fetchone("SELECT COUNT(*) c FROM reservations WHERE payment_method='free' AND admin_created=TRUE")['c'])
@@ -1572,6 +1569,11 @@ def admin_finance():
     movements=[]
     for x in incomes:
         movements.append({"Дата":x.get("paid_at") or x.get("reservation_date"),"Тип":"Free" if x.get("payment_method")=="free" else "Приход по банка" if x.get("payment_method")=="bank" else "Приход","Източник":f"Резервация #{x['id']} · {x['first_name']} {x['last_name']}","Основание":"Части + такса за час" if x.get("payment_due_type")=="parts_and_reservation" else ("Части" if x.get("payment_due_type")=="parts" else "Такса за час"),"Приход EUR":float(x.get("final_amount") or 0),"Разход EUR":0.0,"Тестово":"Да" if x.get("test_payment") else "Не"})
+    part_incomes=fetchall("""SELECT r.id,r.parts_paid_at,r.parts_paid_amount,u.first_name,u.last_name
+      FROM reservations r JOIN users u ON u.id=r.user_id WHERE r.parts_payment_status='paid' ORDER BY r.parts_paid_at DESC""")
+    for x in part_incomes:
+        movements.append({'Дата':x['parts_paid_at'],'Тип':'Приход','Източник':f"Части към резервация #{x['id']} · {x['first_name']} {x['last_name']}",
+          'Основание':'Части','Приход EUR':float(x['parts_paid_amount'] or 0),'Разход EUR':0.0,'Тестово':'Да'})
     for x in expenses:
         movements.append({"Дата":x.get("created_at") or x.get("expense_date"),"Тип":"Разход","Източник":x.get("category"),"Основание":x.get("description") or "Без описание","Приход EUR":0.0,"Разход EUR":float(x.get("amount") or 0),"Тестово":"Не"})
     movements.sort(key=lambda x:str(x["Дата"]),reverse=True)
@@ -1776,12 +1778,12 @@ def admin_panel():
     elif page == "Финанси":
         admin_finance()
     elif page == "Помощ AUTODOC":
-        st.subheader("Видео помощ и линкове към AUTODOC")
+        st.subheader("AUTODOC помощни видеа")
         fields = [
             ("Смяна на масло", "help_oil"), ("Смяна на филтри", "help_filters"),
             ("Дискове и накладки", "help_brakes"), ("Ремонт по интериор", "help_interior"),
             ("Ремонт по екстериор / купе", "help_exterior"), ("Смяна на свещи", "help_spark_plugs"),
-            ("Канал на AUTODOC", "autodoc_channel"), ("Сайт на AUTODOC за части", "autodoc_parts"),
+            ("Канал на AUTODOC", "autodoc_channel"),
         ]
         with st.form("autodoc_help_settings"):
             values = {key: st.text_input(label, value=setting(key, "")) for label, key in fields}
