@@ -14,6 +14,7 @@ from psycopg2.pool import ThreadedConnectionPool
 import streamlit as st
 import time
 import secrets
+from pywebpush import webpush, WebPushException
 from decimal import Decimal
 
 APP_DIR = Path(__file__).parent
@@ -26,6 +27,10 @@ ADMIN_BG = APP_DIR / "Designer (26).png"
 AUTODOC_LOGO = APP_DIR / "auto.dog.jpg"
 AUTODOC_PARTS_URL = "https://www.autodoc.bg/?_gl=1*eouckk*_up*MQ..*_gs*MQ..&gclid=Cj0KCQiAh9vXBhDKARIsAMooYhfPS_LiTItsQeNDS0sJyvrEc_2SxL3II1WIqwrIbK1zcTlv00Gl1fMaAiDZEALw_wcB&gbraid=0AAAAAoWFwrdC3XBhKR6uCiRvUSaypUd-l"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "").strip().strip('"').strip("'")
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "").strip().strip('"').strip("'")
+VAPID_SUBJECT = os.getenv("VAPID_SUBJECT", "").strip()
+
 
 for folder in (DATA_DIR, UPLOAD_DIR, PROFILE_DIR, DOC_DIR):
     folder.mkdir(parents=True, exist_ok=True)
@@ -185,6 +190,21 @@ def init_db():
         "UPDATE notifications SET recipient_role=CASE WHEN user_id IS NULL THEN 'admin' ELSE 'client' END WHERE recipient_role IS NULL",
         "CREATE INDEX IF NOT EXISTS idx_notifications_client ON notifications(user_id,is_read,created_at DESC)",
         "CREATE INDEX IF NOT EXISTS idx_notifications_admin ON notifications(recipient_role,is_read,created_at DESC)",
+        """CREATE TABLE IF NOT EXISTS garage_push_subscriptions(
+            id BIGSERIAL PRIMARY KEY,
+            endpoint TEXT NOT NULL UNIQUE,
+            p256dh TEXT NOT NULL,
+            auth TEXT NOT NULL,
+            recipient_role TEXT NOT NULL CHECK(recipient_role IN ('admin','client')),
+            user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
+            user_agent TEXT,
+            active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+        "CREATE INDEX IF NOT EXISTS idx_garage_push_target ON garage_push_subscriptions(recipient_role,user_id,active)",
+        """CREATE TABLE IF NOT EXISTS garage_push_settings(
+            key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+
     ]
     with db() as conn:
         with conn.cursor() as cur:
@@ -272,10 +292,153 @@ def apply_style():
 def user_by_phone(phone):
     return fetchone("SELECT * FROM users WHERE phone=%s", (phone.strip(),))
 
+def push_ready():
+    return bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY and VAPID_SUBJECT)
+
+
+def push_private_key_valid():
+    try:
+        raw = base64.urlsafe_b64decode(VAPID_PRIVATE_KEY + '=' * (-len(VAPID_PRIVATE_KEY) % 4))
+        return len(raw) == 32
+    except Exception:
+        return False
+
+
+def save_push_subscription(role, user_id, subscription, user_agent=''):
+    if role not in ('admin', 'client') or (role == 'client' and not user_id):
+        return False
+    if not isinstance(subscription, dict):
+        return False
+    keys = subscription.get('keys') or {}
+    endpoint = subscription.get('endpoint')
+    if not endpoint or not keys.get('p256dh') or not keys.get('auth'):
+        return False
+    execute("""INSERT INTO garage_push_subscriptions(endpoint,p256dh,auth,recipient_role,user_id,user_agent,active,updated_at)
+        VALUES(%s,%s,%s,%s,%s,%s,TRUE,NOW())
+        ON CONFLICT(endpoint) DO UPDATE SET p256dh=EXCLUDED.p256dh,auth=EXCLUDED.auth,
+        recipient_role=EXCLUDED.recipient_role,user_id=EXCLUDED.user_id,
+        user_agent=EXCLUDED.user_agent,active=TRUE,updated_at=NOW()""",
+        (endpoint,keys['p256dh'],keys['auth'],role,user_id if role == 'client' else None,user_agent[:500]))
+    return True
+
+
+def send_push(role, title, message, user_id=None):
+    if not push_ready() or not push_private_key_valid():
+        return {'attempted': 0, 'sent': 0, 'errors': ['VAPID не е настроен правилно.']}
+    if role == 'client' and not user_id:
+        return {'attempted': 0, 'sent': 0, 'errors': ['Липсва клиент.']}
+    rows = fetchall("""SELECT id,endpoint,p256dh,auth FROM garage_push_subscriptions
+        WHERE active AND recipient_role=%s AND (%s='admin' OR user_id=%s)""",(role,role,user_id))
+    payload = json.dumps({'title':title,'body':message,'url':'/'},ensure_ascii=False)
+    sent=0; errors=[]
+    for row in rows:
+        try:
+            webpush(subscription_info={'endpoint':row['endpoint'],
+                    'keys':{'p256dh':row['p256dh'],'auth':row['auth']}},
+                    data=payload,vapid_private_key=VAPID_PRIVATE_KEY,
+                    vapid_claims={'sub':VAPID_SUBJECT},ttl=3600)
+            sent += 1
+        except WebPushException as exc:
+            status=getattr(getattr(exc,'response',None),'status_code',None)
+            errors.append(f'HTTP {status or "?"}: {str(exc)[:160]}')
+            if status in (404,410):
+                execute('UPDATE garage_push_subscriptions SET active=FALSE,updated_at=NOW() WHERE id=%s',(row['id'],))
+        except Exception as exc:
+            errors.append(f'{type(exc).__name__}: {str(exc)[:160]}')
+    return {'attempted':len(rows),'sent':sent,'errors':errors}
+
+
 def notify(recipient_role, title, message, user_id=None, target_page=None, reservation_id=None):
     execute("""INSERT INTO notifications(recipient_role,user_id,title,message,target_page,reservation_id)
                VALUES(%s,%s,%s,%s,%s,%s)""",
             (recipient_role,user_id,title,message,target_page,reservation_id))
+    # A temporary push delivery problem must never undo the business action.
+    try:
+        send_push(recipient_role,title,message,user_id)
+    except Exception:
+        pass
+
+
+# The browser component follows the Academy.Manager Web Push opt-in pattern.
+# It registers the service worker from the Streamlit static directory.
+PUSH_COMPONENT = st.components.v2.component(
+    'garage_push_opt_in_v1',
+    html="""<div class="garage-push">
+      <button type="button" id="enable">🔔 Активирай PUSH известия</button>
+      <span id="status" aria-live="polite"></span>
+    </div>""",
+    css=""".garage-push{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 0;color:white}
+    .garage-push button{background:#9b1717;color:white;border:1px solid #ff7777;border-radius:10px;padding:10px 14px;cursor:pointer;font-weight:700}
+    .garage-push button:disabled{opacity:.7;cursor:default}
+    #status{font-size:.82rem;color:#fff}""",
+    js="""export default function(component){
+      const {parentElement,data,setStateValue,setTriggerValue}=component;
+      const button=parentElement.querySelector('#enable');
+      const status=parentElement.querySelector('#status');
+      const keyBytes=(s)=>{const v=(s+'='.repeat((4-s.length%4)%4)).replace(/-/g,'+').replace(/_/g,'/');return Uint8Array.from(atob(v),c=>c.charCodeAt(0));};
+      const publish=(sub)=>{setStateValue('subscription',JSON.stringify(sub.toJSON()));setStateValue('userAgent',navigator.userAgent);setTriggerValue('saveRequest',Date.now());};
+      async function subscribe(){
+        const reg=await navigator.serviceWorker.register('/app/static/service-worker.js',{scope:'/app/static/',updateViaCache:'none'});
+        let sub=await reg.pushManager.getSubscription();
+        if(sub && sub.options && sub.options.applicationServerKey){
+          const current=Array.from(new Uint8Array(sub.options.applicationServerKey));
+          const expected=Array.from(keyBytes(data.publicKey));
+          if(current.length!==expected.length || current.some((x,i)=>x!==expected[i])){await sub.unsubscribe();sub=null;}
+        }
+        if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:keyBytes(data.publicKey)});
+        publish(sub);return sub;
+      }
+      async function boot(){
+        if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)){
+          status.textContent='Този браузър не поддържа Web Push.';button.disabled=true;return;
+        }
+        if(Notification.permission==='granted'){
+          try{await subscribe();status.textContent='✅ PUSH е активиран на това устройство.';button.textContent='🔔 Обнови абонамента';}catch(e){status.textContent='Натисни бутона за повторен опит.';}
+        }else if(Notification.permission==='denied'){
+          status.textContent='Известията са блокирани от настройките на браузъра.';button.disabled=true;
+        }
+      }
+      button.addEventListener('click',async()=>{
+        button.disabled=true;status.textContent='Активиране...';
+        try{
+          const permission=await Notification.requestPermission();
+          if(permission!=='granted')throw new Error('Не е дадено разрешение за известия.');
+          await subscribe();status.textContent='✅ PUSH е активиран на това устройство.';button.textContent='🔔 Обнови абонамента';
+        }catch(e){status.textContent='⚠️ '+(e.message||String(e));}
+        finally{button.disabled=false;}
+      });
+      boot().catch(()=>{status.textContent='Неуспешна проверка на PUSH.';});
+    }"""
+)
+
+
+def render_push_opt_in(role,user_id=None):
+    if not push_ready():
+        st.caption('🔔 PUSH не е конфигуриран в Render (VAPID ключове). Камбанката продължава да работи.')
+        return
+    if not push_private_key_valid():
+        st.warning('VAPID_PRIVATE_KEY е с невалиден формат.')
+        return
+    identity = f'{role}_{user_id or 0}'
+    key = f'garage_push_{identity}'
+    result = PUSH_COMPONENT(data={'publicKey':VAPID_PUBLIC_KEY},
+        default={'subscription':'','userAgent':'','saveRequest':None},key=key,
+        on_subscription_change=lambda:None,on_userAgent_change=lambda:None,
+        on_saveRequest_change=lambda:None,height=68)
+    state=st.session_state.get(key,{}) or {}
+    raw=getattr(result,'subscription','') or state.get('subscription') or ''
+    ua=getattr(result,'userAgent','') or state.get('userAgent') or ''
+    if raw:
+        try:
+            subscription=json.loads(raw)
+            endpoint=subscription.get('endpoint') or ''
+            if endpoint:
+                existing=fetchone('SELECT id FROM garage_push_subscriptions WHERE endpoint=%s AND recipient_role=%s AND user_id IS NOT DISTINCT FROM %s AND active',
+                    (endpoint,role,user_id if role=='client' else None))
+                if not existing:
+                    save_push_subscription(role,user_id,subscription,ua)
+        except Exception:
+            st.caption('Абонаментът не можа да се запази. Опитай отново.')
 
 def notification_center(role, user_id=None):
     if role == "client":
@@ -304,13 +467,20 @@ def notification_center(role, user_id=None):
             st.markdown("---")
 
 def expire_stale_parts_requests():
-    execute("""UPDATE reservations
-               SET status='Анулирана', parts_status='Изтекла заявка'
-               WHERE wants_parts=TRUE
-                 AND payment_status<>'paid'
-                 AND expires_at IS NOT NULL
-                 AND expires_at < NOW()
-                 AND parts_status IN ('Очаква преглед','Оферта изпратена','Избор от клиента','Изборът е потвърден')""")
+    expired = []
+    with db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""UPDATE reservations SET status='Анулирана',parts_status='Изтекла заявка'
+                WHERE wants_parts=TRUE AND payment_status<>'paid' AND expires_at IS NOT NULL
+                AND expires_at<NOW() AND status<>'Анулирана'
+                AND parts_status IN ('Очаква преглед','Оферта изпратена','Избор от клиента','Изборът е потвърден')
+                RETURNING id,user_id""")
+            expired=cur.fetchall()
+    for row in expired:
+        notify('client','Изтекла заявка',f"Резервация #{row['id']} е анулирана след изтичане на срока.",
+            user_id=row['user_id'],target_page='Моите резервации',reservation_id=row['id'])
+        notify('admin','Изтекла заявка',f"Резервация #{row['id']} е анулирана след изтичане на срока.",
+            target_page='Резервации',reservation_id=row['id'])
 
 def reservation_fee():
     try:
@@ -1028,6 +1198,7 @@ def client_panel():
 
     # Камбанката е видима във всяка секция на клиентския профил.
     notification_center("client",user["id"])
+    render_push_opt_in("client",user["id"])
 
     page = st.session_state.client_page
     st.markdown("---")
@@ -1111,6 +1282,13 @@ def admin_reservations():
                     notify("client","Изборът е потвърден",f"Избраните артикули за резервация #{r['id']} са потвърдени. Вече можете да платите.",user_id=r["user_id"],target_page="Моите резервации",reservation_id=r["id"]); st.session_state.admin_flash=f"Изборът на клиента за #{r['id']} е потвърден. Изпратено е известие за плащане."; st.rerun()
             if st.button("Запази статус / PIN / съобщение",key=f"save_meta_{r['id']}",use_container_width=True):
                 execute("UPDATE reservations SET status=%s,admin_note=%s,door_pin=%s WHERE id=%s",(ns,note.strip() or None,pin.strip() or None,r["id"]))
+                changes=[]
+                if ns != r['status']: changes.append(f"Статус: {ns}.")
+                if (pin.strip() or None) != r.get('door_pin'): changes.append('PIN за достъп е обновен.')
+                if (note.strip() or None) != r.get('admin_note'): changes.append('Имате ново съобщение от сервиза.')
+                if changes:
+                    notify('client','Обновена резервация',f"Резервация #{r['id']}: " + ' '.join(changes),
+                        user_id=r['user_id'],target_page='Моите резервации',reservation_id=r['id'])
                 st.session_state.admin_flash=f"Резервация #{r['id']} е обновена."; st.rerun()
 
 def admin_archive():
@@ -1208,6 +1386,15 @@ def admin_panel():
 
     # Камбанката е видима във всяка секция на Admin профила.
     notification_center("admin")
+    render_push_opt_in("admin")
+    with st.expander('🔔 Диагностика на PUSH'):
+        active=fetchone("SELECT COUNT(*) AS c FROM garage_push_subscriptions WHERE active AND recipient_role='admin'")
+        st.caption(f"Активни администраторски устройства: {active['c']}")
+        if st.button('Изпрати тестов PUSH към администраторските устройства',key='garage_test_admin_push'):
+            result=send_push('admin','Тестово PUSH известие','Проверка от Self-Service Garage.')
+            st.info(f"Опитани: {result['attempted']} · Приети от PUSH услугата: {result['sent']}")
+            for error in result['errors']:st.warning(error)
+
 
     if page == "Табло":
         pending = fetchone("SELECT COUNT(*) AS c FROM reservations WHERE status='Очаква потвърждение'")["c"]
@@ -1346,6 +1533,9 @@ def admin_panel():
                         ),
                     )
 
+                    if new != r['status']:
+                        notify('client','Обновен технически сигнал',f"Сигнал #{r['id']}: статус {new}.",
+                            user_id=r['user_id'],target_page='Технически проблем')
                     if new == "Решено":
                         st.session_state.admin_flash = (
                             f"Потвърдено: сигнал #{r['id']} "
