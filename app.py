@@ -207,6 +207,10 @@ def init_db():
           sender_role TEXT NOT NULL CHECK(sender_role IN ('admin','client')),
           message TEXT NOT NULL,is_read BOOLEAN NOT NULL DEFAULT FALSE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_version TEXT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS video_notice_version TEXT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS accepted_at TIMESTAMPTZ",
         "CREATE INDEX IF NOT EXISTS idx_garage_chat ON garage_chat_messages(user_id,id DESC)",
         "ALTER TABLE garage_chat_messages ADD COLUMN IF NOT EXISTS file_name TEXT",
         "ALTER TABLE garage_chat_messages ADD COLUMN IF NOT EXISTS file_mime TEXT",
@@ -718,6 +722,34 @@ def logout():
     if token: execute("DELETE FROM login_sessions WHERE token_hash=%s",(session_hash(token),))
     st.session_state.clear(); st.query_params.clear(); st.rerun()
 
+TERMS_VERSION = "garage-terms-1.0"
+PRIVACY_VERSION = "garage-privacy-1.0"
+VIDEO_VERSION = "garage-video-1.0"
+
+TERMS_TEXT = """**ОБЩИ УСЛОВИЯ ЗА ИЗПОЛЗВАНЕ НА SELF-SERVICE GARAGE**
+
+Оператор: **Заеков сървиз ООД**.
+
+1. **Самостоятелна работа.** Клиентът използва сервизния пост, инструментите и оборудването самостоятелно и е длъжен да спазва инструкциите за безопасност, ограниченията за използване и указанията на оператора.
+2. **Рискове и безопасност.** Работата по автомобили, с подемници и инструменти може да причини сериозни наранявания. Клиентът не трябва да използва оборудване без необходимите знания или инструктаж, при неизправност, под въздействието на алкохол или упойващи вещества, или да заобикаля защитни механизми. При опасност незабавно прекратява работа и уведомява администрацията.
+3. **Отговорност.** Клиентът отговаря за вредите, причинени виновно от него, включително при неспазване на инструкциите. Операторът не поема отговорност за вреди, причинени единствено от неправомерни действия на клиента, доколкото законът допуска това. Нищо в тези условия не изключва законовата отговорност на оператора за неизправно оборудване, негови действия или бездействия, телесни увреждания или други случаи, за които освобождаване от отговорност е недопустимо.
+4. **Имущество.** Умишленото повреждане на инструменти, подемници, врати или друг инвентар е забранено. При доказана виновна повреда операторът може да прекрати достъпа и да поиска обезщетение за действително установените вреди по закон. Видеозаписи могат да се използват като доказателства само законосъобразно. Нормалното износване не се санкционира.
+5. **Достъп.** PIN кодът е персонален за резервацията и не се предоставя на други лица. Клиентът спазва резервирания период и правилата на обекта.
+6. **Видеонаблюдение.** В обозначените сервизни зони има видеонаблюдение за безопасност, защита на имуществото и установяване на инциденти. Подробностите са в отделното уведомление.
+"""
+PRIVACY_TEXT = """**ИНФОРМАЦИЯ ЗА ЛИЧНИТЕ ДАННИ**
+
+Администратор на данните: **Заеков сървиз ООД**. При регистрация се обработват име, фамилия, телефон, незадължителен имейл, защитена стойност на паролата, резервации и кореспонденция, за създаване на профил, предоставяне на услугата, обслужване на заявки и изпълнение на законови задължения. Правните основания са изпълнение на договор, законово задължение и, когато е приложимо, легитимен интерес. Достъп имат само упълномощени лица и технически доставчици при подходящи гаранции. Данните се пазят само за необходимия период според целта и законовите срокове. Имате права на достъп, корекция, изтриване, ограничаване, преносимост и възражение, когато са приложими, както и право на жалба до КЗЛД (cpdp.bg).
+
+**Преди публично пускане:** допълнете адрес, имейл за контакт, конкретни срокове за съхранение и получатели в пълната политика за поверителност.
+"""
+VIDEO_TEXT = """**УВЕДОМЛЕНИЕ ЗА ВИДЕОНАБЛЮДЕНИЕ**
+
+Администратор: **Заеков сървиз ООД**. В обозначените зони на сервиза се извършва видеонаблюдение със запис за безопасност на хората, защита на оборудването и установяване на инциденти. Правно основание: легитимен интерес, след оценка на необходимостта и баланса на интересите. **Обичаен срок на съхранение: до 8 дни**, след което записите се изтриват автоматично; записи, необходими за конкретен инцидент или законово производство, могат да бъдат запазени отделно за необходимия законосъобразен срок. Достъп имат само упълномощени лица; предоставяне на компетентни органи става при законово основание. Заснетите лица имат права по GDPR, включително на информация, достъп и възражение, когато са приложими, и право на жалба до КЗЛД (cpdp.bg).
+
+Видеонаблюдението трябва да е обозначено с информационни табели **преди влизане** в наблюдаваните зони. Настоящата отметка потвърждава информираност, а не представлява съгласие като правно основание за камерите.
+"""
+
 def register_view():
     st.subheader("Бърза регистрация")
     with st.form("register_form"):
@@ -727,29 +759,34 @@ def register_view():
         email = st.text_input("Имейл")
         password = st.text_input("Парола *", type="password")
         password2 = st.text_input("Повтори паролата *", type="password")
+        st.markdown("### Задължителни условия")
+        with st.expander("📄 Прочети Общите условия за използване на сервиза"):
+            st.markdown(TERMS_TEXT)
+        accept_terms = st.checkbox("Прочетох и приемам Общите условия за използване на сервиза, включително правилата за безопасност и отговорността при повреди. *")
+        with st.expander("🔒 Прочети информацията за личните данни"):
+            st.markdown(PRIVACY_TEXT)
+        accept_privacy = st.checkbox("Запознах се с информацията за обработване на личните ми данни. *")
+        with st.expander("📹 Прочети уведомлението за видеонаблюдение"):
+            st.markdown(VIDEO_TEXT)
+        accept_video = st.checkbox("Информиран съм за видеонаблюдението в сервиза и 8-дневния срок за съхранение на записите. *")
         submitted = st.form_submit_button("Създай профил", use_container_width=True)
     if submitted:
-        if not all([first.strip(), last.strip(), phone.strip(), password]): st.error("Попълни всички задължителни полета.")
-        elif password != password2: st.error("Паролите не съвпадат.")
-        elif user_by_phone(phone): st.error("Вече има профил с този телефон.")
+        if not all([first.strip(), last.strip(), phone.strip(), password]):
+            st.error("Попълни всички задължителни полета.")
+        elif password != password2:
+            st.error("Паролите не съвпадат.")
+        elif not (accept_terms and accept_privacy and accept_video):
+            st.error("За регистрация трябва да потвърдите и трите задължителни условия.")
+        elif user_by_phone(phone):
+            st.error("Вече има профил с този телефон.")
         else:
-            row = execute("""
-            INSERT INTO users(
-                first_name,last_name,phone,email,
-                password_hash,profile_photo
-            )
-            VALUES(%s,%s,%s,%s,%s,%s)
-            RETURNING id
-            """,
-            (
-                first.strip(),
-                last.strip(),
-                phone.strip(),
-                email.strip(),
-                hash_value(password),
-                None
-            ), True)
-            create_login_session("client",row["id"]); st.rerun()
+            row = execute("""INSERT INTO users(first_name,last_name,phone,email,password_hash,profile_photo,
+                terms_version,privacy_version,video_notice_version,accepted_at)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW()) RETURNING id""",
+                (first.strip(),last.strip(),phone.strip(),email.strip(),hash_value(password),None,
+                 TERMS_VERSION,PRIVACY_VERSION,VIDEO_VERSION),True)
+            create_login_session("client",row["id"])
+            st.rerun()
 
 def login_view():
 
